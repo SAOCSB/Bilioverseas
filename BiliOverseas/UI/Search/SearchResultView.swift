@@ -221,10 +221,6 @@ private struct SearchPaneContainer<Item: Identifiable, Content: View>: View {
     let isActive: Bool
     let emptyText: String
     let content: Content
-    /// The list whose first load ran to the end. Until then an idle empty list means "not loaded
-    /// yet" (spinner); afterwards it is really empty, also when `FeedFilter` hid every result of
-    /// the first pages while `hasMore` is still true (that used to spin forever).
-    @State private var loadedList: ObjectIdentifier?
 
     init(list: PagedListModel<Item>, isActive: Bool, emptyText: String, @ViewBuilder content: () -> Content) {
         _list = ObservedObject(wrappedValue: list)
@@ -240,7 +236,9 @@ private struct SearchPaneContainer<Item: Identifiable, Content: View>: View {
                     SearchErrorStateView(message: error) {
                         Task { await list.refresh() }
                     }
-                } else if !list.isLoading && (!list.hasMore || loadedList == ObjectIdentifier(list)) {
+                } else if !list.isLoading && (!list.hasMore || list.didLoad) {
+                    // A page came and nothing is left to show: really empty, also when `FeedFilter` hid every result of
+                    // the first pages while `hasMore` is still true. Before any page an idle list is "not loaded yet".
                     StateMessageView(systemImage: "magnifyingglass", message: emptyText,
                                      retry: list.hasMore ? { Task { await list.loadMore() } } : nil)
                 } else {
@@ -258,12 +256,13 @@ private struct SearchPaneContainer<Item: Identifiable, Content: View>: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .id(ObjectIdentifier(list))
         .task(id: SearchPaneLoadKey(list: ObjectIdentifier(list), active: isActive)) {
-            let id = ObjectIdentifier(list)
-            // Once per list: an empty or failed tab is not re-requested on every swipe back to it
-            // (search is risk-controlled; 重试 / searching again reload on demand).
-            guard isActive, loadedList != id else { return }
-            await list.loadIfNeeded()
-            if !Task.isCancelled { loadedList = id }
+            // Once per list: an empty or failed tab is not re-requested on every swipe back to it (search is
+            // risk-controlled; 重试 / searching again reload on demand). The list itself knows whether a page
+            // came: this task can be restarted while its first run is still going (the keyboard leaving does
+            // that), and must not take that for a finished load (a new keyword then showed 「没有找到」 until 重试).
+            guard isActive, list.errorMessage == nil else { return }
+            // In a task of its own, so that such a restart does not cancel the request and send it again.
+            await Task { await list.loadIfNeeded() }.value
         }
     }
 }

@@ -42,6 +42,11 @@ final class DeepLinkCenter {
         }
     }
 
+    /// A link the user chose to open inside the app (`ClipboardLinkWatcher`), already resolved.
+    func open(_ target: BiliLinkTarget) {
+        deliver(target.route)
+    }
+
     private func deliver(_ route: Route) {
         if let open {
             open(route)

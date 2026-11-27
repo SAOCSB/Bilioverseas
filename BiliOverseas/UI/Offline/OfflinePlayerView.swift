@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UIKit
 
@@ -15,6 +16,8 @@ struct OfflinePlayerView: View {
 
     /// Navigation depth when this page first appeared (to tell "popped" from "covered").
     @State private var stackDepth: Int?
+    /// Ends fullscreen for a page pushed above this one (`TabRouter.pushes`).
+    @State private var pushObservation: AnyCancellable?
     @State private var resumeOnAppear = false
     @State private var confirmDelete = false
 
@@ -44,7 +47,14 @@ struct OfflinePlayerView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
         .onAppear {
-            if stackDepth == nil { stackDepth = router.path.count }
+            let depth = stackDepth ?? router.path.count
+            stackDepth = depth
+            if pushObservation == nil {
+                // A page pushed under the fullscreen player (a link from outside, `DeepLinkCenter`) shows once that
+                // has gone.
+                let pagePlayer = player
+                pushObservation = router.pushes(above: depth) { [weak pagePlayer] in pagePlayer?.exitFullscreen() }
+            }
             if lifetime.onRelease == nil {
                 // The player too (the model only holds it weakly): it must outlive the page's state until
                 // the position is saved and playback stopped.

@@ -72,6 +72,8 @@ struct RootTabView: View {
             }
             // CI self test (inactive unless launched with -BiliSmokeTest).
             SmokeTest.start(router: homeRouter)
+            // 「识别剪贴板里的链接」: from now on a link can be opened; it also watches the app leave and come back.
+            ClipboardLinkWatcher.shared.start()
         }
         // 「检查未读动态」: every 5 minutes while logged in and in the foreground.
         .task(id: unreadPollKey) {

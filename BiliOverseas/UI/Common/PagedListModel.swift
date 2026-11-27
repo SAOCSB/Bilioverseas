@@ -18,6 +18,10 @@ final class PagedListModel<Item: Identifiable>: ObservableObject where Item.ID: 
     /// The last rows came on screen while a page was loading; their `onAppear` will not fire again, so
     /// the next page is loaded once that one is in.
     private var wantsMore = false
+    /// `loadIfNeeded` came while a load was still marked as running. When that load was a cancelled one (SwiftUI
+    /// restarts a view's `.task`, and the old run takes a moment to unwind), nothing would load the first page:
+    /// it is asked again once that load has ended without one.
+    private var wantsFirstPage = false
     private var generation = 0
     private let fetch: (String?) async throws -> Page<Item>
     /// Optional post-filter (e.g. FeedFilter) applied to every page.
@@ -42,13 +46,19 @@ final class PagedListModel<Item: Identifiable>: ObservableObject where Item.ID: 
         errorMessage = nil
         isLoading = false
         wantsMore = false
+        wantsFirstPage = false
         await load(reset: true)
     }
 
     /// First load only: a list that already loaded (even empty, e.g. everything filtered) is not
     /// re-requested every time it reappears; a failed first load is retried.
     func loadIfNeeded() async {
-        if items.isEmpty && !isLoading && !didLoad { await load(reset: false) }
+        guard items.isEmpty, !didLoad else { return }
+        if isLoading {
+            wantsFirstPage = true
+            return
+        }
+        await load(reset: false)
     }
 
     func loadMore() async {
@@ -78,6 +88,7 @@ final class PagedListModel<Item: Identifiable>: ObservableObject where Item.ID: 
         seen = Set(newItems.map(\.id))
         removed = []
         wantsMore = false
+        wantsFirstPage = false
         lastSeenID = nil
         next = nil
         hasMore = true
@@ -146,6 +157,11 @@ final class PagedListModel<Item: Identifiable>: ObservableObject where Item.ID: 
         }
         if gen == generation {
             isLoading = false
+            if wantsFirstPage {
+                wantsFirstPage = false
+                // Cancelled before a page came: the caller that was turned away still waits for the first one.
+                if items.isEmpty && !didLoad && errorMessage == nil { Task { await loadIfNeeded() } }
+            }
             if wantsMore {
                 wantsMore = false
                 if hasMore { Task { await loadMore() } }

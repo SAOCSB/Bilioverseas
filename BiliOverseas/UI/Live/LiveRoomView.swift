@@ -6,6 +6,11 @@ import Combine
 /// and the live danmaku chat (WebSocket) with an optional scrolling overlay.
 struct LiveRoomView: View {
     @StateObject private var model: LiveRoomModel
+    @EnvironmentObject private var router: TabRouter
+    /// How deep the stack stood with this page on top.
+    @State private var stackDepth: Int?
+    /// Ends fullscreen for a page pushed above this one (`TabRouter.pushes`).
+    @State private var pushObservation: AnyCancellable?
 
     init(roomId: Int64) {
         _model = StateObject(wrappedValue: LiveRoomModel(roomId: roomId))
@@ -31,6 +36,14 @@ struct LiveRoomView: View {
         // cancelled then would leave fullscreen without the stream.
         .task { await Task { await model.loadIfNeeded() }.value }
         .onAppear {
+            let depth = stackDepth ?? router.path.count
+            stackDepth = depth
+            if pushObservation == nil {
+                // A page pushed under the fullscreen player (a link from outside, `DeepLinkCenter`) shows once that
+                // has gone.
+                let chrome = model.chrome
+                pushObservation = router.pushes(above: depth) { [weak chrome] in chrome?.exitFullscreen() }
+            }
             model.chrome.isPageShown = true
             model.viewDidAppear()
             model.chrome.scheduleHide()

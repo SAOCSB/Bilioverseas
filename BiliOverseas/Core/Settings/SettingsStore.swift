@@ -129,6 +129,9 @@ struct GeneralSettings: SettingsGroup {
     var showLastSeenHint: Bool = true
     /// 「搜索建议」 while typing in the search field.
     var searchSuggestion: Bool = true
+    /// 「识别剪贴板里的链接」: when the app becomes active with a Bilibili link on the clipboard, ask whether to open
+    /// it (`ClipboardLinkWatcher`).
+    var asksToOpenClipboardLinks: Bool = true
     /// 「检查未读动态」: check for new dynamics every 5 minutes and badge the 动态 tab.
     var checkUnreadDynamics: Bool = true
     /// 「竖屏视频进入短视频」: tapping a portrait video in 推荐 opens the 短视频 feed from it, like the

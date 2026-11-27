@@ -917,9 +917,18 @@ final class PlayerController: ObservableObject {
         }
     }
 
-    /// Back from the page fullscreen gave way to (`pagePathChanged`).
+    /// Back from the page fullscreen gave way to (`pagePathChanged`). Sideways only while the phone is still held
+    /// that way: turning the picture against an upright phone would come as a surprise.
     func reenterFullscreen() {
-        enterFullscreen(byRotation: false, deviceOrientation: nil, story: storyWhenPageReturns)
+        let upright = storyWhenPageReturns || isVerticalVideo
+        if !upright {
+            guard UIDevice.current.orientation.isLandscape else { return }
+            // A player that failed takes no notice of the phone being turned (`applyDeviceOrientation`): sideways
+            // fullscreen would stay when the phone is put upright again.
+            if case .failed = status { return }
+        }
+        // Sideways it counts as entered by turning the phone, which is what holds it there: turned upright, it ends.
+        enterFullscreen(byRotation: !upright, deviceOrientation: nil, story: storyWhenPageReturns)
     }
 
     func exitFullscreen(animated: Bool = true) {
@@ -1029,11 +1038,16 @@ final class PlayerController: ObservableObject {
         surface.setNeedsLayout()
     }
 
-    /// A page was opened from fullscreen, and SwiftUI holds the push back for as long as fullscreen covers the stack.
+    /// A page was opened while fullscreen, and SwiftUI holds the push back for as long as fullscreen covers the stack:
+    /// fullscreen gives way to it and comes back with the player's page (`reenterFullscreen`). From the vertical-video
+    /// screen (search, the uploader …) as that screen; sideways (a commenter's page opened from 评论, a link from
+    /// outside through `DeepLinkCenter`) if the phone is still held that way by then.
     private func pagePathChanged(count: Int) {
-        guard isOnVerticalScreen, count > fullscreenPathCount else { return }
+        guard isFullscreen, count > fullscreenPathCount else { return }
+        // Set before fullscreen ends: it is also what tells a 连播 held by the comments that they closed for a page,
+        // not for the next video.
         refullscreenWhenPageReturns = true
-        storyWhenPageReturns = true
+        storyWhenPageReturns = isOnVerticalScreen
         exitFullscreen()
     }
 

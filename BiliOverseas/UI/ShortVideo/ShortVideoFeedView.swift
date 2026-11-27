@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import SwiftUI
 
 /// 短视频: the official app's vertical "story" mode (`VerticalVideoViews.swift`). Videos with danmaku between the
@@ -20,6 +21,8 @@ struct ShortVideoFeedView: View {
     @State private var cleared = false
     /// Navigation depth when this page first appeared: back at it, the pages opened from here have gone.
     @State private var stackDepth: Int?
+    /// Closes the landscape player for a page pushed above this one (`TabRouter.pushes`).
+    @State private var pushObservation: AnyCancellable?
 
     init(start: ShortVideoItem? = nil) {
         _model = StateObject(wrappedValue: ShortVideoFeedModel(start: start))
@@ -77,6 +80,11 @@ struct ShortVideoFeedView: View {
             model.pageOnScreenChanged(true)
             let depth = stackDepth ?? router.path.count
             stackDepth = depth
+            if pushObservation == nil {
+                // Not left to `onChange` below alone: a page under the landscape player may not be told in time.
+                let feed = model
+                pushObservation = router.pushes(above: depth) { [weak feed] in feed?.closeLandscape() }
+            }
             // A swipe back brings this on while the video's page above it still plays, and may stop halfway. Its path update
             // lands when it is done.
             if router.path.count <= depth { model.setVisible(true) }

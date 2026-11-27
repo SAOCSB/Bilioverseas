@@ -116,10 +116,13 @@ struct SettingsView: View {
                     ToastCenter.shared.show("已清空搜索历史")
                 }
             }
+            SettingsToggleRow(title: "识别剪贴板里的链接",
+                              subtitle: "切回 App 时，剪贴板里有 B 站链接就询问是否打开",
+                              isOn: $settings.general.asksToOpenClipboardLinks)
         } header: {
             Text("隐私")
         } footer: {
-            Text("关闭「记录观看历史」后，观看的视频不会出现在 B 站历史记录中，也无法在其他设备上继续播放。")
+            Text("关闭「记录观看历史」后，观看的视频不会出现在 B 站历史记录中，也无法在其他设备上继续播放。\n识别剪贴板链接时，如果系统每次都先问是否允许粘贴，可以在系统设置 → App → Bilioverseas →「从其他 App 粘贴」里选「允许」。")
         }
     }
 

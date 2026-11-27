@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 /// Every push destination in the app. Views navigate with `NavigationLink(value: Route.x)` or
@@ -89,6 +90,16 @@ final class TabRouter: ObservableObject {
         withTransaction(transaction) { path.removeLast() }
     }
     func popToRoot() { path = NavigationPath() }
+
+    /// Calls `onPush` whenever the stack grows beyond `depth` (the depth at which the asking page is on top). A
+    /// subscription and not `onChange`: SwiftUI does not serve a page while a fullscreen presentation covers it, and
+    /// that is when a page opened from elsewhere (`DeepLinkCenter`: a link, the clipboard question) has to end the
+    /// fullscreen above it.
+    func pushes(above depth: Int, _ onPush: @escaping () -> Void) -> AnyCancellable {
+        $path.map(\.count).removeDuplicates().sink { count in
+            if count > depth { onPush() }
+        }
+    }
 }
 
 /// Resolves a route to its screen. Each screen type is implemented by its feature folder.

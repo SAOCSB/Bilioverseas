@@ -58,6 +58,8 @@ struct PlaybackItem: Equatable {
     /// A downloaded file (离线缓存): AVPlayer plays it directly — no playurl, heartbeat or proxy, and no quality /
     /// codec / CDN menus. Danmaku and SmartSkip still load when online (failures are ignored).
     var localFileURL: URL? = nil
+    /// The danmaku stored with that file (`OfflineDanmakuFile`): shown from there, and none are asked for.
+    var localDanmakuURL: URL? = nil
 }
 
 /// One entry of the in-player 「选集」 list (parts, 合集 episodes or PGC episodes), supplied by the detail page.
@@ -660,7 +662,11 @@ final class PlayerController: ObservableObject {
             resumeOnContainerAppear = true
         }
         hasFirstFrame = false
-        surface.danmaku.load(cid: newItem.cid, aid: newItem.aid, duration: newItem.duration)
+        if let stored = newItem.localDanmakuURL.flatMap(OfflineDanmakuFile.read) {
+            surface.danmaku.load(items: stored.items, duration: newItem.duration)
+        } else {
+            surface.danmaku.load(cid: newItem.cid, aid: newItem.aid, duration: newItem.duration)
+        }
         // Re-attaching the layer in the background (auto-next during background play) would get the new item
         // paused by the system (QA1668); `appWillEnterForeground` re-attaches it.
         if UIApplication.shared.applicationState != .background { surface.reattachPlayerIfNeeded() }

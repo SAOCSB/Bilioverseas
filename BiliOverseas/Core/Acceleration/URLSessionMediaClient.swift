@@ -40,6 +40,10 @@ final class URLSessionMediaClient: MediaHTTPClient {
 
     func get(_ url: URL, range: ByteRange, highPriority: Bool) -> AsyncThrowingStream<MediaFetchEvent, Error> {
         let pipe = MediaEventPipe()
+        if NetworkCut.isOn {
+            pipe.finish(throwing: MediaFetchError.connectFailed("no network"))
+            return pipe.makeStream()
+        }
         guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
               let host = url.host, !host.isEmpty, range.start >= 0, range.end >= range.start else {
             pipe.finish(throwing: MediaFetchError.invalidURL)

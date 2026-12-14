@@ -62,6 +62,20 @@ struct AppKey: Equatable {
     static let tv = AppKey(key: "4409e2ce8ffd12b8", secret: "59b43e04ad6965f34319062b478f83dd")
 }
 
+/// A device with no network at all, for checking 离线缓存 as on a plane without touching the Mac's own connection:
+/// launched with `-BiliNoNetwork`, a debug build fails every request of its own (API, images, media) at once and
+/// reports itself offline. Release builds have no such switch.
+enum NetworkCut {
+    #if DEBUG
+    static let isOn = ProcessInfo.processInfo.arguments.contains("-BiliNoNetwork")
+    /// `-BiliMeteredNetwork`: the connection counts as mobile data (the Simulator only has the Mac's own).
+    static let pretendsMetered = ProcessInfo.processInfo.arguments.contains("-BiliMeteredNetwork")
+    #else
+    static let isOn = false
+    static let pretendsMetered = false
+    #endif
+}
+
 /// Shared HTTP client for every Bilibili request.
 ///
 /// Cookies (SESSDATA, bili_jct, buvid3 …) live in `cookieStorage`, which `AuthService`
@@ -161,6 +175,7 @@ final class BiliHTTP: @unchecked Sendable {
             req.httpBody = Data(BiliHTTP.encodeQuery(bodyParams, sorted: false).utf8)
         }
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        if NetworkCut.isOn { throw URLError(.notConnectedToInternet) }
         do {
             let (data, resp) = try await session.data(for: req)
             guard let http = resp as? HTTPURLResponse else { throw BiliError.other("非 HTTP 响应") }

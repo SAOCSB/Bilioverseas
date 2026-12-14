@@ -7,11 +7,21 @@ import Foundation
 
 /// What the CDN serves for a task (resolved again on every run and when the signed URLs are about to expire).
 struct OfflineSource: Equatable {
-    /// `durl[0]` url + backup urls, https.
+    /// The file's URLs, https: `durl[0]` url + backup urls, or for DASH the video representation's.
     var urls: [String]
     /// The qn the server returned and its title ("1080P 高清").
     var quality: Int = 0
     var qualityTitle: String = ""
+    var container: OfflineContainer = .progressive
+    /// DASH: the audio representation's URLs (empty: the video has no sound track), and which representations
+    /// these are (`DashStream.codecFamily`, the audio id).
+    var audioURLs: [String] = []
+    var videoCodec: String = ""
+    var audioId: Int = 0
+    /// Bytes the files are expected to take, from the bit rates (0 = unknown).
+    var estimatedBytes: Int64 = 0
+    /// Where the account had got to with this part (seconds, 0 = nowhere): a new cache starts from there.
+    var accountPosition: Double = 0
 }
 
 /// A transfer that returned normally without delivering any byte of its range: a failed attempt (retried after a
@@ -29,6 +39,10 @@ enum OfflineDownloadError: LocalizedError, Equatable {
     case writeFailed(String)
     case incomplete
     case fileMissing
+    /// The account may only watch a preview of it (会员 / 付费 content).
+    case previewOnly
+    /// The downloaded video and audio could not be joined into one file.
+    case mergeFailed(String)
 
     var errorDescription: String? {
         switch self {
@@ -38,6 +52,8 @@ enum OfflineDownloadError: LocalizedError, Equatable {
         case .writeFailed: return "写入缓存文件失败"
         case .incomplete: return "缓存未完成，请重试"
         case .fileMissing: return "缓存文件已丢失，请重新缓存"
+        case .previewOnly: return "当前账号只能试看，无法缓存"
+        case .mergeFailed(let reason): return reason.isEmpty ? "合并音视频失败" : "合并音视频失败（\(reason)）"
         }
     }
 }

@@ -390,7 +390,7 @@ final class LiveRoomModel: ObservableObject {
 
     func viewDidAppear() {
         isVisible = true
-        UIApplication.shared.isIdleTimerDisabled = true
+        ScreenAwake.set(.liveRoom, true)
         if startOnAppear {
             startOnAppear = false
             resumeOnAppear = false
@@ -405,7 +405,7 @@ final class LiveRoomModel: ObservableObject {
     /// Pushing another page (or popping) pauses playback and closes the socket, unless PiP is on.
     func viewDidDisappear() {
         isVisible = false
-        UIApplication.shared.isIdleTimerDisabled = false
+        ScreenAwake.set(.liveRoom, false)
         guard !player.isPiPActive else { return }
         if player.wantsPlay {
             resumeOnAppear = true

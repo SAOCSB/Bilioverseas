@@ -3,8 +3,10 @@ import Foundation
 // 离线缓存 (offline download) data model: the persisted task list, the byte ranges of each file already on disk and
 // the plan of what is still missing. Everything here is pure and Codable, so the manifest round-trips in unit tests.
 //
-// What is downloaded: the html5 progressive MP4 (`VideoAPI.progressivePlayInfo`, one file, ≤ 1080P), which AVPlayer
-// plays from the sandbox without the local proxy (PlaybackItem.localFileURL).
+// What is downloaded: up to 1080P the html5 progressive MP4 (`VideoAPI.progressivePlayInfo`, one file); above that,
+// and for 番剧, the DASH video and audio files, joined into one MP4 when both are complete. Either way a finished
+// task is one `video.mp4`, which AVPlayer plays from the sandbox without the local proxy
+// (PlaybackItem.localFileURL), next to its cover and, when asked for, its danmaku.
 
 enum OfflineTaskState: String, Codable, Hashable {
     /// Queued; starts when a download slot is free (also: interrupted by a relaunch or the app going to background).
@@ -15,6 +17,25 @@ enum OfflineTaskState: String, Codable, Hashable {
     /// Gave up after its retries; 重试 queues it again.
     case failed
     case completed
+}
+
+/// How a task's media arrives.
+enum OfflineContainer: String, Codable, Hashable {
+    /// One html5 MP4 (≤ 1080P), playable as it is.
+    case progressive
+    /// DASH: a video file and an audio file, joined into one MP4 when both are complete.
+    case dash
+}
+
+/// The danmaku stored next to a cached part.
+enum OfflineDanmakuState: String, Codable, Hashable {
+    /// Not asked for: nothing is fetched.
+    case none
+    /// Asked for and not fetched yet.
+    case pending
+    case saved
+    /// The last try failed; it is repeated when the network is back, and on 「更新弹幕」.
+    case failed
 }
 
 /// Closed byte span `[start, end]` as stored in the manifest.
@@ -168,6 +189,32 @@ struct OfflineTask: Codable, Hashable, Identifiable {
     var completedAt: Date?
     /// Local playback position for 继续播放 (seconds, 0 = from the start).
     var lastPosition: Double = 0
+    /// When it was last played from the cache, and whether it was ever played to its end.
+    var lastPlayedAt: Date?
+    var watched = false
+    /// 番剧: the episode and its season (0 for an ordinary video).
+    var epId: Int64 = 0
+    var seasonId: Int64 = 0
+    /// The 合集 (`s<id>`) or 番剧 season (`pgc<id>`) this part was cached from, "" for none: its cached parts are
+    /// listed together and played one after another, in `groupOrder` (its place in the 合集, from 0).
+    var groupID: String = ""
+    var groupTitle: String = ""
+    var groupOrder: Int = 0
+    /// Which files the bytes on disk belong to (see `OfflineContainer`); for DASH also the representation, so a
+    /// download that continues asks for the same files.
+    var container: OfflineContainer = .progressive
+    var videoCodec: String = ""
+    var audioId: Int = 0
+    /// DASH: the audio file (`totalBytes` / `written` are the video's until the task is complete, then the MP4's).
+    var audioTotalBytes: Int64 = 0
+    var audioWritten = OfflineRangeSet()
+    /// What the 缓存 sheet expected it to take (0 = unknown): the size shown until the real one is known.
+    var estimatedBytes: Int64 = 0
+    /// 「同时下载弹幕」 was on, how far that got, and what is stored.
+    var wantsDanmaku = false
+    var danmakuState: OfflineDanmakuState = .none
+    var danmakuCount = 0
+    var danmakuSavedAt: Date?
 
     init(aid: Int64, bvid: String, cid: Int64, title: String) {
         id = OfflineTask.makeID(aid: aid, bvid: bvid, cid: cid)
@@ -206,26 +253,45 @@ struct OfflineTask: Codable, Hashable, Identifiable {
     /// Bytes on disk.
     var receivedBytes: Int64 {
         if state == .completed { return totalBytes }
-        return totalBytes > 0 ? written.byteCount(within: totalBytes) : written.byteCount
+        let video = totalBytes > 0 ? written.byteCount(within: totalBytes) : written.byteCount
+        let audio = audioTotalBytes > 0 ? audioWritten.byteCount(within: audioTotalBytes) : audioWritten.byteCount
+        return video + audio
+    }
+
+    /// Bytes the finished task takes: the real size once the server told it, else the sheet's estimate (0 = unknown).
+    var expectedBytes: Int64 {
+        if state == .completed { return totalBytes }
+        guard totalBytes > 0 else { return max(estimatedBytes, receivedBytes) }
+        return totalBytes + audioTotalBytes
     }
 
     /// 0 … 1 (0 while the size is unknown).
     var progress: Double {
         if state == .completed { return 1 }
         guard totalBytes > 0 else { return 0 }
-        return min(1, Double(receivedBytes) / Double(totalBytes))
+        return min(1, Double(receivedBytes) / Double(totalBytes + audioTotalBytes))
     }
 
-    /// "P2 第二集" for multi-part archives, "" otherwise.
+    /// "P2 第二集" for multi-part archives, the episode's own title for 番剧, "" otherwise.
     var displayPart: String {
+        if epId > 0 { return partTitle }
         guard partCount > 1 else { return "" }
         return partTitle.isEmpty ? "P\(page)" : "P\(page) \(partTitle)"
     }
 
     /// The online video page of this part.
     var videoRef: VideoRef {
-        VideoRef(aid: aid, bvid: bvid, cid: cid, title: title, cover: cover)
+        var ref = VideoRef(aid: aid, bvid: bvid, cid: cid, title: title, cover: cover)
+        ref.epId = epId
+        ref.seasonId = seasonId
+        return ref
     }
+
+    /// Played to the end at least once and not begun again since.
+    var isWatched: Bool { watched && resumePosition <= 0 }
+
+    /// The stored danmaku can be shown.
+    var hasDanmaku: Bool { danmakuState == .saved }
 
     /// Where 继续播放 starts: the saved position unless it is at the very start or end.
     var resumePosition: Double {
@@ -238,7 +304,9 @@ struct OfflineTask: Codable, Hashable, Identifiable {
     enum CodingKeys: String, CodingKey {
         case id, aid, bvid, cid, title, cover, ownerName, ownerMid, duration, isVertical, page, partTitle, partCount
         case requestedQuality, quality, qualityTitle, state, totalBytes, written, errorMessage, createdAt, completedAt
-        case lastPosition
+        case lastPosition, lastPlayedAt, watched, epId, seasonId, groupID, groupTitle, groupOrder
+        case container, videoCodec, audioId, audioTotalBytes, audioWritten, estimatedBytes
+        case wantsDanmaku, danmakuState, danmakuCount, danmakuSavedAt
     }
 
     init(from decoder: Decoder) throws {
@@ -268,6 +336,25 @@ struct OfflineTask: Codable, Hashable, Identifiable {
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         completedAt = try c.decodeIfPresent(Date.self, forKey: .completedAt)
         lastPosition = try c.decodeIfPresent(Double.self, forKey: .lastPosition) ?? 0
+        lastPlayedAt = try c.decodeIfPresent(Date.self, forKey: .lastPlayedAt)
+        watched = try c.decodeIfPresent(Bool.self, forKey: .watched) ?? false
+        epId = try c.decodeIfPresent(Int64.self, forKey: .epId) ?? 0
+        seasonId = try c.decodeIfPresent(Int64.self, forKey: .seasonId) ?? 0
+        groupID = try c.decodeIfPresent(String.self, forKey: .groupID) ?? ""
+        groupTitle = try c.decodeIfPresent(String.self, forKey: .groupTitle) ?? ""
+        groupOrder = try c.decodeIfPresent(Int.self, forKey: .groupOrder) ?? 0
+        let rawContainer = try c.decodeIfPresent(String.self, forKey: .container) ?? ""
+        container = OfflineContainer(rawValue: rawContainer) ?? .progressive
+        videoCodec = try c.decodeIfPresent(String.self, forKey: .videoCodec) ?? ""
+        audioId = try c.decodeIfPresent(Int.self, forKey: .audioId) ?? 0
+        audioTotalBytes = try c.decodeIfPresent(Int64.self, forKey: .audioTotalBytes) ?? 0
+        audioWritten = (try? c.decodeIfPresent(OfflineRangeSet.self, forKey: .audioWritten)) ?? OfflineRangeSet()
+        estimatedBytes = try c.decodeIfPresent(Int64.self, forKey: .estimatedBytes) ?? 0
+        wantsDanmaku = try c.decodeIfPresent(Bool.self, forKey: .wantsDanmaku) ?? false
+        let rawDanmaku = try c.decodeIfPresent(String.self, forKey: .danmakuState) ?? ""
+        danmakuState = OfflineDanmakuState(rawValue: rawDanmaku) ?? (wantsDanmaku ? .pending : .none)
+        danmakuCount = try c.decodeIfPresent(Int.self, forKey: .danmakuCount) ?? 0
+        danmakuSavedAt = try c.decodeIfPresent(Date.self, forKey: .danmakuSavedAt)
     }
 }
 
@@ -325,14 +412,24 @@ struct OfflineManifest: Codable {
 
 // MARK: - Storage layout
 
-/// `Application Support/Offline/`: `tasks.json` plus one directory per task holding `video.mp4` (`video.mp4.part`
-/// while downloading). Excluded from iCloud backup.
+/// `Application Support/Offline/`: `tasks.json`, the reports of what was watched that still have to reach the account
+/// (`history-outbox.json`), and one directory per task holding `video.mp4` (while downloading: `video.mp4.part`, or
+/// for DASH `dash-video.mp4` + `dash-audio.mp4` and then `merged.mp4`), `cover.jpg` and `danmaku.json`. Excluded
+/// from iCloud backup.
 struct OfflineStorageLayout {
     let root: URL
 
     static let manifestName = "tasks.json"
+    static let outboxName = "history-outbox.json"
     static let videoName = "video.mp4"
     static let partialSuffix = ".part"
+    // `.mp4`: AVFoundation opens a file by its extension, and these two are read to be joined.
+    static let dashVideoName = "dash-video.mp4"
+    static let dashAudioName = "dash-audio.mp4"
+    static let mergedName = "merged.mp4"
+    static let danmakuName = "danmaku.json"
+    /// Files of the root that are not a task's directory.
+    static let rootFiles: Set<String> = [manifestName, outboxName]
 
     init(root: URL) {
         self.root = root
@@ -353,4 +450,15 @@ struct OfflineStorageLayout {
     func partialURL(for id: String) -> URL {
         directory(for: id).appendingPathComponent(Self.videoName + Self.partialSuffix)
     }
+
+    var outboxURL: URL { root.appendingPathComponent(Self.outboxName) }
+
+    func dashVideoURL(for id: String) -> URL { directory(for: id).appendingPathComponent(Self.dashVideoName) }
+
+    func dashAudioURL(for id: String) -> URL { directory(for: id).appendingPathComponent(Self.dashAudioName) }
+
+    /// What the two DASH files are joined into, before it becomes `video.mp4`.
+    func mergedURL(for id: String) -> URL { directory(for: id).appendingPathComponent(Self.mergedName) }
+
+    func danmakuURL(for id: String) -> URL { directory(for: id).appendingPathComponent(Self.danmakuName) }
 }

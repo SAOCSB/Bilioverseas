@@ -3,8 +3,9 @@ import SwiftUI
 import UIKit
 
 /// Plays a cached part with the normal player (`PlaybackItem.localFileURL`: no playurl, proxy or heartbeat, works
-/// without a network) — `Route.offlinePlayer`. Below the player: the video's info, 查看视频详情 / 删除缓存, and the
-/// other cached parts of the same video (auto-next plays them in order).
+/// without a network) — `Route.offlinePlayer`. The danmaku stored with the part are shown from their file. Below
+/// the player: the video's info, 查看视频详情 / 删除缓存, and the other cached parts of the same video, 合集 or 番剧
+/// (auto-next plays them in order). Where it stops is kept per part (`OfflineDownloadManager.recordPlayback`).
 struct OfflinePlayerView: View {
     @StateObject private var model: OfflinePlayerModel
     @StateObject private var player = PlayerController()
@@ -161,6 +162,7 @@ struct OfflinePlayerView: View {
                     .buttonStyle(.bordered)
                 }
                 .tint(.biliPink)
+                danmakuLine(task)
                 if model.siblings.count > 1 {
                     partsList
                 }
@@ -172,16 +174,47 @@ struct OfflinePlayerView: View {
         }
     }
 
+    /// What is stored of the danmaku, and the way to get (new) ones while there is a network.
+    private func danmakuLine(_ task: OfflineTask) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "text.bubble")
+            Text(danmakuText(task))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+            Spacer(minLength: 8)
+            if task.danmakuState != .pending {
+                Button(task.hasDanmaku ? "更新弹幕" : "下载弹幕") {
+                    model.refreshDanmaku()
+                }
+                .foregroundColor(.biliPink)
+            }
+        }
+        .font(.caption)
+        .foregroundColor(.secondary)
+    }
+
+    private func danmakuText(_ task: OfflineTask) -> String {
+        switch task.danmakuState {
+        case .none: return "没有缓存弹幕（联网播放时照常加载）"
+        case .pending: return "弹幕下载中…"
+        case .failed: return "弹幕没有下载成功"
+        case .saved:
+            guard let at = task.danmakuSavedAt else { return "已缓存弹幕 \(task.danmakuCount) 条" }
+            return "已缓存弹幕 \(task.danmakuCount) 条 · \(Fmt.dateTime(Int64(at.timeIntervalSince1970)))"
+        }
+    }
+
     private var partsList: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("已缓存的分P（\(model.siblings.count)）")
+            Text("\(model.listTitle)（\(model.siblings.count)）")
                 .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
                 .padding(.bottom, 6)
-            ForEach(model.siblings) { part in
+            ForEach(Array(model.siblings.enumerated()), id: \.element.id) { index, part in
                 Button {
                     model.play(part.id)
                 } label: {
-                    partRow(part, selected: part.id == model.currentId)
+                    partRow(part, number: index + 1, selected: part.id == model.currentId)
                 }
                 .buttonStyle(.plain)
                 Divider()
@@ -189,18 +222,22 @@ struct OfflinePlayerView: View {
         }
     }
 
-    private func partRow(_ part: OfflineTask, selected: Bool) -> some View {
+    private func partRow(_ part: OfflineTask, number: Int, selected: Bool) -> some View {
         HStack(spacing: 10) {
-            Text("P\(part.page)")
+            Text(model.isSeries ? "\(number)" : "P\(part.page)")
                 .font(.system(size: 13, weight: .medium).monospacedDigit())
                 .frame(minWidth: 34, alignment: .leading)
-            Text(part.partTitle.isEmpty ? "P\(part.page)" : part.partTitle)
+            Text(OfflinePlayerModel.rowTitle(part, inSeries: model.isSeries))
                 .font(.system(size: 14))
                 .lineLimit(2)
             Spacer(minLength: 8)
             if selected {
                 Image(systemName: "waveform")
                     .font(.system(size: 12))
+            } else if let watched = OfflineFormat.watched(part) {
+                Text(watched)
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundColor(.secondary)
             } else if part.duration > 0 {
                 Text(Fmt.duration(part.duration))
                     .font(.system(size: 11).monospacedDigit())
@@ -225,13 +262,18 @@ struct OfflinePlayerView: View {
 
 // MARK: - Model
 
-/// The part on screen, its cached siblings, playback and the saved position.
+/// The part on screen, the cached parts it plays on to, playback and the record of where each one stopped.
 @MainActor
 final class OfflinePlayerModel: ObservableObject {
     @Published private(set) var currentId: String
     private let manager: OfflineDownloadManager
     private weak var player: PlayerController?
     private var started = false
+    private var cancellables: Set<AnyCancellable> = []
+
+    /// How often the position is written down while it plays: an app closed from the switcher (or a flat battery)
+    /// tells nobody.
+    static let saveInterval: TimeInterval = 10
 
     init(taskId: String) {
         currentId = taskId
@@ -240,10 +282,25 @@ final class OfflinePlayerModel: ObservableObject {
 
     var current: OfflineTask? { manager.task(id: currentId) }
 
-    /// Cached parts of the same video, in part order.
+    /// The cached parts of the same video, 合集 or 番剧 season, in play order.
     var siblings: [OfflineTask] {
         guard let task = current else { return [] }
-        return manager.completedTasks.filter { $0.aid == task.aid && $0.bvid == task.bvid }.sorted { $0.page < $1.page }
+        return OfflineLibrary.siblings(of: task, in: manager.tasks)
+    }
+
+    /// They are videos of a 合集 or episodes of a 番剧 (not the parts of one video).
+    var isSeries: Bool { !(current?.groupID.isEmpty ?? true) }
+
+    var listTitle: String {
+        guard let task = current, isSeries else { return "已缓存的分P" }
+        return task.groupTitle.isEmpty ? "已缓存的选集" : "已缓存 · \(task.groupTitle)"
+    }
+
+    /// What a row of the list is called: the episode's own name in a 番剧, the video's in a 合集, the part's otherwise.
+    static func rowTitle(_ part: OfflineTask, inSeries: Bool) -> String {
+        if part.epId > 0 { return part.partTitle.isEmpty ? part.title : part.partTitle }
+        if inSeries { return part.displayPart.isEmpty ? part.title : "\(part.title) · \(part.displayPart)" }
+        return part.partTitle.isEmpty ? "P\(part.page)" : part.partTitle
     }
 
     func attach(_ player: PlayerController) {
@@ -253,8 +310,18 @@ final class OfflinePlayerModel: ObservableObject {
         }
         // 列表循环 with a single cached part: the player loops it itself (the screen lock stays).
         player.loopsAtEnd = { [weak self] in self?.loopsAlone ?? false }
+        player.onSelectEpisode = { [weak self] id, _ in
+            Task { @MainActor in self?.play(id) }
+        }
         guard !started else { return }
         started = true
+        player.$currentTime
+            .throttle(for: .seconds(Self.saveInterval), scheduler: DispatchQueue.main, latest: true)
+            .sink { [weak self] _ in self?.savePosition() }
+            .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)
+            .sink { [weak self] _ in self?.savePosition() }
+            .store(in: &cancellables)
         play(currentId)
     }
 
@@ -266,23 +333,26 @@ final class OfflinePlayerModel: ObservableObject {
         }
         if id != currentId { savePosition() }
         currentId = id
-        player.load(Self.playbackItem(task, file: file))
-        updateNext()
+        player.load(Self.playbackItem(task, file: file, danmaku: manager.danmakuFileURL(for: task)))
+        updateNeighbours()
     }
 
     /// The current part finished: 「播放顺序」 as on the video page — 播完暂停 stops, 顺序播放 / 自动连播 play the next
     /// cached part, 列表循环 wraps to the first (单个循环 is replayed by the player itself).
     func advance() {
-        manager.savePosition(currentId, seconds: 0)
+        if let task = current {
+            let length = player.map(\.duration) ?? 0
+            manager.recordPlayback(currentId, position: length > 0 ? length : task.duration, finished: true)
+        }
         let next: OfflineTask?
         switch AppSettings.shared.player.playRepeat {
         case .pause, .singleCycle:
             return
         case .listOrder, .autoPlayRelated:
-            next = nextPart()
+            next = OfflineLibrary.next(after: currentId, in: siblings)
         case .listCycle:
             guard current != nil else { return }
-            next = nextPart() ?? siblings.first.flatMap { $0.id == currentId ? nil : $0 }
+            next = OfflineLibrary.next(after: currentId, in: siblings, wrapping: true)
             if next == nil {
                 // The only cached part (normally looped by the player, `loopsAlone`).
                 player?.play()
@@ -293,21 +363,25 @@ final class OfflinePlayerModel: ObservableObject {
         play(next.id)
     }
 
-    /// 列表循环 and no other cached part of this video to go to.
+    /// 列表循环 and no other cached part to go to.
     private var loopsAlone: Bool {
         AppSettings.shared.player.playRepeat == .listCycle && current != nil
             && siblings.allSatisfy { $0.id == currentId }
     }
 
+    /// Writes down where the part on screen is. Not before its picture is there (the position is still 0 then and
+    /// would wipe the one it is about to go on from), and not at its end (`advance` has recorded that).
     func savePosition() {
-        guard let player, let item = player.item, item.localFileURL != nil else { return }
+        guard let player, let item = player.item, item.localFileURL != nil, player.hasFirstFrame else { return }
+        if case .ended = player.status { return }
         let id = OfflineTask.makeID(aid: item.aid, bvid: item.bvid, cid: item.cid)
-        manager.savePosition(id, seconds: player.currentTime)
+        manager.recordPlayback(id, position: player.currentTime)
     }
 
     /// The page was popped.
     func close() {
         savePosition()
+        cancellables.removeAll()
         player?.stop()
     }
 
@@ -316,24 +390,35 @@ final class OfflinePlayerModel: ObservableObject {
         manager.delete([currentId])
     }
 
-    private func nextPart() -> OfflineTask? {
-        let list = siblings
-        guard let i = list.firstIndex(where: { $0.id == currentId }), i + 1 < list.count else { return nil }
-        return list[i + 1]
+    /// 「更新弹幕」 / 「下载弹幕」 for the part on screen (they show the next time it is opened).
+    func refreshDanmaku() {
+        manager.refreshDanmaku([currentId])
+        ToastCenter.shared.show(OfflineNetworkMonitor.shared.current.isOnline ? "正在下载弹幕，下次打开时生效"
+                                : "没有网络，联网后自动下载弹幕")
     }
 
-    private func updateNext() {
-        player?.onNext = nextPart() == nil ? nil : { [weak self] in
-            Task { @MainActor in
-                guard let self, let next = self.nextPart() else { return }
-                self.play(next.id)
-            }
-        }
+    /// 「下一集」 / 「上一集」 and the 选集 list of the fullscreen player.
+    private func updateNeighbours() {
+        guard let player else { return }
+        let list = siblings
+        let index = list.firstIndex { $0.id == currentId }
+        let nextId = index.flatMap { $0 + 1 < list.count ? list[$0 + 1].id : nil }
+        let previousId = index.flatMap { $0 > 0 ? list[$0 - 1].id : nil }
+        player.onNext = nextId.map { id in { [weak self] in Task { @MainActor in self?.play(id) } } }
+        player.onPrevious = previousId.map { id in { [weak self] in Task { @MainActor in self?.play(id) } } }
+        let series = isSeries
+        let entries = list.count > 1 ? list.map { part in
+            PlayerEpisodeEntry(id: part.id, title: Self.rowTitle(part, inSeries: series), isCurrent: part.id == currentId)
+        } : []
+        // Only on a change: the page observes the player.
+        if player.episodeEntries != entries { player.episodeEntries = entries }
     }
 
     /// Contract 1: the normal player with `localFileURL` set; starts at the saved position (0 = the beginning).
-    static func playbackItem(_ task: OfflineTask, file: URL) -> PlaybackItem {
+    static func playbackItem(_ task: OfflineTask, file: URL, danmaku: URL? = nil) -> PlaybackItem {
         var item = PlaybackItem(aid: task.aid, bvid: task.bvid, cid: task.cid, title: task.title)
+        item.epId = task.epId
+        item.seasonId = task.seasonId
         item.subtitle = task.displayPart
         item.cover = task.cover
         item.ownerName = task.ownerName
@@ -342,6 +427,7 @@ final class OfflinePlayerModel: ObservableObject {
         item.isVertical = task.isVertical
         item.startTime = task.resumePosition
         item.localFileURL = file
+        item.localDanmakuURL = danmaku
         return item
     }
 }

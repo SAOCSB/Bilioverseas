@@ -118,6 +118,14 @@ struct GeneralSettings: SettingsGroup {
     var reportHistory: Bool = true
     /// Keep local search history.
     var saveSearchHistory: Bool = true
+    /// 离线缓存 「仅在 Wi-Fi 下缓存」: on mobile data the queue waits, and starting a cache asks first.
+    var offlineWiFiOnly: Bool = true
+    /// 离线缓存 「同时下载弹幕」 as last left in the 缓存 sheet.
+    var offlineDanmaku: Bool = true
+    /// The 清晰度 last picked in the 缓存 sheet (0: none yet, the player's preferred quality is offered).
+    var offlineQuality: Int = 0
+    /// 离线缓存 「缓存时保持屏幕常亮」: the screen does not lock while a download runs (iOS stops them soon after).
+    var offlineKeepAwake: Bool = true
     /// The old 「首页使用app端推荐」 switch, no longer shown. A save with it off becomes 首页推荐来源 网页端 at launch
     /// (`AppSettings.init`); `FeedAPI.recommendSource` reads it the same way.
     var useAppFeed: Bool = true

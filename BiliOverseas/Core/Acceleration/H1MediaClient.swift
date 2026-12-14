@@ -93,6 +93,10 @@ final class H1MediaClient: MediaHTTPClient {
 
     func get(_ url: URL, range: ByteRange, highPriority: Bool) -> AsyncThrowingStream<MediaFetchEvent, Error> {
         let pipe = MediaEventPipe(highWaterBytes: maxBufferedBytesPerRequest)
+        if NetworkCut.isOn {
+            pipe.finish(throwing: MediaFetchError.connectFailed("no network"))
+            return pipe.makeStream()
+        }
         guard let target = H1RequestTarget(url: url), range.start >= 0, range.end >= range.start else {
             pipe.finish(throwing: MediaFetchError.invalidURL)
             return pipe.makeStream()

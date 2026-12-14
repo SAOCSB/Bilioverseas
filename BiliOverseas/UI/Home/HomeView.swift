@@ -205,6 +205,8 @@ struct HomeView: View {
             topBar
             HomeTopTabBar(selection: $selection)
             Divider()
+            // No network (or 推荐 cannot load): the way to what was cached, above whatever the tab shows.
+            OfflineHomeBanner(feed: models.recommend)
             TabView(selection: $selection) {
                 LiveHomeView(model: models.live, reselect: models.reselect(for: .live))
                     .tag(HomeTopTab.live)

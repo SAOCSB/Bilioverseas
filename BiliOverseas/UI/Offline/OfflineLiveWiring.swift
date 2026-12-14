@@ -1,10 +1,12 @@
+import Combine
 import Foundation
 import UIKit
 
-// The app-wide 离线缓存 manager: Application Support/Offline, the html5 progressive MP4 from playurl, BTR downloaders
-// (multi-CDN host swap per the 加速 settings) on the HTTP/1.1 client with the URLSession fallback, and the UIKit
-// lifecycle — downloads go on for the background time iOS grants, stop (bytes kept) when it runs out, and continue
-// when the app returns to the foreground.
+// The app-wide 离线缓存 manager: Application Support/Offline, playurl of the signed-in account (the html5 MP4 up to
+// 1080P, DASH above it and for 番剧, joined by `OfflineMuxer`), BTR downloaders (multi-CDN host swap per the 加速
+// settings) on the HTTP/1.1 client with the URLSession fallback, the danmaku and history endpoints, the network the
+// device is on, and the UIKit lifecycle — downloads go on for the background time iOS grants, stop (bytes kept) when
+// it runs out, and continue when the app returns to the foreground.
 
 extension OfflineDownloadManager {
     static let shared: OfflineDownloadManager = {
@@ -20,11 +22,22 @@ extension OfflineDownloadManager.Dependencies {
         var tuning = BTRTuning.standard
         // No playback deadline: lemon's pace-aware hedging saves duplicate traffic on slow overseas links.
         tuning.pacedHedgeWithoutDeadline = true
-        return OfflineDownloadManager.Dependencies(
+        let resolver = OfflineSourceResolver.live
+        let network = OfflineNetworkMonitor.shared
+        var live = OfflineDownloadManager.Dependencies(
             layout: OfflineStorageLayout(root: OfflineStorageLayout.defaultRoot()),
-            resolveSource: { task in try await OfflineProgressiveSource.resolve(task) },
+            resolveSource: { task in try await resolver.resolve(task) },
             makeDownloader: { config in BTRDownloader(config: config, client: client, auto: nil, tuning: tuning) },
             settings: { AppSettings.shared.acceleration })
+        live.mux = { video, audio, output in try await OfflineMuxer.mux(video: video, audio: audio, output: output) }
+        live.inspect = { url in await OfflineMuxer.inspect(url) }
+        live.fetchDanmaku = { task in await OfflineDanmakuFetcher.live(task) }
+        live.network = { network.current }
+        live.wifiOnly = { AppSettings.shared.general.offlineWiFiOnly }
+        live.reportsHistory = { AppSettings.shared.general.reportHistory }
+        live.accountMid = { BiliHTTP.shared.isLoggedIn ? BiliHTTP.shared.mid : nil }
+        live.sendHistory = { report in await OfflineHistorySender.send(report) }
+        return live
     }
 }
 
@@ -36,7 +49,46 @@ enum OfflineMediaClient {
         useFallback: AccelerationEngine.forceURLSessionTransport)
 }
 
-/// UIApplication notifications → the manager (delivered synchronously on the main thread).
+/// What was watched from the cache, on its way to the account's history (`OfflineHistoryOutbox`).
+enum OfflineHistorySender {
+    /// false: not delivered, the report stays for the next occasion.
+    static func send(_ report: OfflineHistoryReport) async -> Bool {
+        let http = BiliHTTP.shared
+        guard http.isLoggedIn, http.mid == report.mid else { return false }
+        do {
+            try await VideoAPI.heartbeat(aid: report.aid, bvid: report.bvid, cid: report.cid, epId: report.epId,
+                                         seasonId: report.seasonId, playedTime: report.playedTime,
+                                         type: report.epId > 0 ? 4 : 3)
+            return true
+        } catch let error as BiliError {
+            // The server answered and refused this one (the video is gone, say): asking again changes nothing,
+            // and it must not hold up the reports behind it. Anything else is the network: later.
+            if case .api(let code, _) = error { return code != -101 && code != -352 && code != -412 }
+            return false
+        } catch {
+            return false
+        }
+    }
+}
+
+/// Why the screen must not lock by itself. `isIdleTimerDisabled` is one switch for the whole app: it is on while
+/// anybody has a reason, so the live room leaving does not end a download's hold (or the other way round).
+@MainActor
+enum ScreenAwake {
+    enum Reason: Hashable {
+        case liveRoom
+        case offlineDownload
+    }
+
+    private static var reasons: Set<Reason> = []
+
+    static func set(_ reason: Reason, _ on: Bool) {
+        if on { reasons.insert(reason) } else { reasons.remove(reason) }
+        UIApplication.shared.isIdleTimerDisabled = !reasons.isEmpty
+    }
+}
+
+/// UIApplication notifications, the network and the settings → the manager (delivered on the main thread).
 @MainActor
 final class OfflineAppEventRelay: NSObject {
     static let shared = OfflineAppEventRelay()
@@ -45,6 +97,7 @@ final class OfflineAppEventRelay: NSObject {
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     /// Ends the background time early once nothing is downloading any more.
     private var backgroundWatch: Task<Void, Never>?
+    private var cancellables: Set<AnyCancellable> = []
 
     func attach(_ manager: OfflineDownloadManager) {
         guard self.manager == nil else { return }
@@ -56,6 +109,38 @@ final class OfflineAppEventRelay: NSObject {
                        name: UIApplication.willEnterForegroundNotification, object: nil)
         nc.addObserver(self, selector: #selector(willTerminate),
                        name: UIApplication.willTerminateNotification, object: nil)
+
+        // After the change itself (`@Published` tells before it stores): the manager reads the new value.
+        OfflineNetworkMonitor.shared.$state
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak manager] _ in
+                manager?.networkChanged()
+                self?.fetchMissingCovers()
+            }
+            .store(in: &cancellables)
+        let general = AppSettings.shared.$general
+        general.map(\.offlineWiFiOnly)
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak manager] _ in manager?.networkChanged() }
+            .store(in: &cancellables)
+        // Turned off: what was waiting to be reported is dropped, not kept for the day it is turned on again.
+        general.map(\.reportHistory)
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak manager] _ in manager?.flushHistory() }
+            .store(in: &cancellables)
+        // 「缓存时保持屏幕常亮」: iOS stops a download about half a minute after the screen locks.
+        manager.$tasks.map { tasks in tasks.contains { $0.state == .downloading } }
+            .removeDuplicates()
+            .combineLatest(general.map(\.offlineKeepAwake).removeDuplicates())
+            .receive(on: DispatchQueue.main)
+            .sink { downloading, wanted in ScreenAwake.set(.offlineDownload, downloading && wanted) }
+            .store(in: &cancellables)
     }
 
     /// Keeps downloading for the background time iOS grants; stops (bytes kept) when it expires.
@@ -93,6 +178,13 @@ final class OfflineAppEventRelay: NSObject {
     @objc private func willEnterForeground() {
         endBackgroundTask()
         manager?.resumeAfterSuspend()
+        fetchMissingCovers()
+    }
+
+    /// A cover that could not be fetched when its part was queued: again, so the list has it without a network.
+    func fetchMissingCovers() {
+        guard let manager, OfflineNetworkMonitor.shared.current.isOnline else { return }
+        OfflineCoverStore.saveMissing(for: manager.tasks)
     }
 
     @objc private func willTerminate() {

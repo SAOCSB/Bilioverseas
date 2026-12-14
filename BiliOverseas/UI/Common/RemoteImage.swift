@@ -36,6 +36,8 @@ final class ImagePipeline: @unchecked Sendable {
     func image(for url: String) async -> UIImage? {
         guard !url.isEmpty, let u = URL(string: url) else { return nil }
         if let img = cached(url) { return img }
+        // Not from the disk cache either: what shows then is what the app stored on purpose.
+        if NetworkCut.isOn { return nil }
         lock.lock()
         if let t = inflight[url] { lock.unlock(); return await t.value }
         let task = Task<UIImage?, Never> { [session] in

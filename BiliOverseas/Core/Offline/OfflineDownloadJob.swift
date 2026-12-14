@@ -2,8 +2,9 @@ import Foundation
 
 // One run of one offline task: resolve the CDN URLs (playurl), probe the file, then fetch every missing byte range
 // with the BTR downloader — multi-CDN host swap, parallel pieces over many connections, hedging, ban list — with
-// `lanes` ranges in flight, writing the bytes at their offsets in `video.mp4.part`. Cancelling the run (pause,
-// delete, app going to background) keeps everything written so far; the next run fetches only what is missing.
+// `lanes` ranges in flight, every piece writing its bytes where they belong in `video.mp4.part` as they arrive.
+// Cancelling the run (pause, delete, app going to background) keeps everything written so far; the next run
+// fetches only what is missing.
 
 /// What the CDN serves for a task (resolved again on every run and when the signed URLs are about to expire).
 struct OfflineSource: Equatable {
@@ -60,21 +61,27 @@ enum OfflineDownloadError: LocalizedError, Equatable {
 
 /// Knobs of one run (tests shrink them).
 struct OfflineJobConfig {
-    /// BTR threads of a download when the acceleration setting is 自动.
+    /// BTR threads of a download where no 「下载线程数」 is given (`Dependencies.threads` is nil) and the
+    /// acceleration setting is 自动.
     static let defaultThreads = 16
 
     var chunkBytes: Int64 = OfflineRangePlanner.defaultChunkBytes
     /// Ranges in flight at once. They share the downloader's connections, so the slow tail of one range does not
-    /// leave the others idle.
+    /// leave the others idle (`OfflineSpeedPlan.lanes` for a thread count).
     var lanes = 2
     /// Failed attempts of one chunk before the task fails (an attempt that wrote bytes resets the count).
     var attemptsPerChunk = 4
-    /// false (加速 off): one connection to Bilibili's own URLs (`downloadDirect`), as the player does.
+    /// false: one connection to Bilibili's own URLs (`downloadDirect`), as the player does with 加速 off.
     var accelerated = true
+    /// The downloader's bulk path (`downloadScattered`): pieces of 1–4 MiB written at their own offsets as they
+    /// arrive. false: the player's pieces (≤ 1 MiB, ~0.6 s each), handed over in file order.
+    var scattered = true
     var retryPauseMs: Double = 1000
     var progressIntervalMs: Double = 500
     /// Signed URLs are refreshed this long before their `deadline=`.
     var refreshLeadSeconds: Double = URLRefreshPolicy.leadSeconds
+    /// What the file's downloader thought of each CDN host when the run ended (`OfflineNodeMemory`).
+    var onNodes: (([CDNNodeStatus]) -> Void)?
 }
 
 struct OfflineJobProgress: Equatable {
@@ -222,6 +229,7 @@ final class OfflineDownloadJob: @unchecked Sendable {
         defer {
             writer.synchronize()
             writer.close()
+            config.onNodes?(downloader.stats.nodes)
             downloader.cancelAll()
         }
         // Bytes the manifest records but the file no longer holds (removed or truncated) are fetched again.
@@ -343,10 +351,18 @@ final class OfflineDownloadJob: @unchecked Sendable {
 
     private func transfer(_ range: ByteRange, kind: BTRRangeKind, direct: Bool, track: BTRTrackHandle,
                           writer: OfflineFileWriter) async throws -> Int64 {
+        if !direct, kind == .ordinary, config.scattered {
+            return try await downloader.downloadScattered(range, track: track, priority: 100) { [weak self] data, offset in
+                guard let self else { throw CancellationError() }
+                // Never outside what was asked for, whatever the downloader says.
+                guard offset >= range.start else { return }
+                try self.store(data, at: offset, limit: range.end, writer: writer)
+            }
+        }
         let cursor = OfflineWriteCursor(range.start)
         let sink: (Data) async throws -> Void = { [weak self] data in
             guard let self else { throw CancellationError() }
-            try self.store(data, cursor: cursor, limit: range.end, writer: writer)
+            cursor.value += Int64(try self.store(data, at: cursor.value, limit: range.end, writer: writer))
         }
         if direct {
             return try await downloader.downloadDirect(range, track: track, onBytes: sink)
@@ -358,18 +374,20 @@ final class OfflineDownloadJob: @unchecked Sendable {
 
     // MARK: State (lock-protected; only synchronous functions take the lock)
 
-    private func store(_ data: Data, cursor: OfflineWriteCursor, limit: Int64, writer: OfflineFileWriter) throws {
-        let offset = cursor.value
-        guard !data.isEmpty, offset <= limit else { return }
+    /// Writes `data` at `offset`, cut at `limit` (the last byte asked for), and counts it as on disk. Returns how
+    /// many bytes that were.
+    @discardableResult
+    private func store(_ data: Data, at offset: Int64, limit: Int64, writer: OfflineFileWriter) throws -> Int {
+        guard !data.isEmpty, offset <= limit else { return 0 }
         let usable = Int(min(Int64(data.count), limit - offset + 1))
         try writer.write(usable == data.count ? data : data.prefix(usable), at: offset)
-        cursor.value = offset + Int64(usable)
         let r = ByteRange(start: offset, end: offset + Int64(usable) - 1)
         lock.lock()
         written.insert(r)
         writtenThisRun.insert(r)
         bytesThisRun += Int64(usable)
         lock.unlock()
+        return usable
     }
 
     /// Fixes the file size. In the probe a new size restarts the file with only the bytes of this run; later it
@@ -432,7 +450,7 @@ final class OfflineDownloadJob: @unchecked Sendable {
     }
 }
 
-/// Next offset of one transfer (its `onBytes` calls are sequential).
+/// Next offset of one in-order transfer (its `onBytes` calls are sequential).
 final class OfflineWriteCursor: @unchecked Sendable {
     var value: Int64
     init(_ value: Int64) { self.value = value }

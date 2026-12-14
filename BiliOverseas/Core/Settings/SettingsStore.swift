@@ -126,6 +126,10 @@ struct GeneralSettings: SettingsGroup {
     var offlineQuality: Int = 0
     /// 离线缓存 「缓存时保持屏幕常亮」: the screen does not lock while a download runs (iOS stops them soon after).
     var offlineKeepAwake: Bool = true
+    /// 离线缓存 「下载线程数」: connections the download queue may use at once (`OfflineSpeedPlan`).
+    var offlineThreads: Int = OfflineSpeedPlan.defaultThreads
+    /// 离线缓存 「同时缓存」: videos downloading at the same time; they share the threads.
+    var offlineParallel: Int = OfflineSpeedPlan.defaultParallel
     /// The old 「首页使用app端推荐」 switch, no longer shown. A save with it off becomes 首页推荐来源 网页端 at launch
     /// (`AppSettings.init`); `FeedAPI.recommendSource` reads it the same way.
     var useAppFeed: Bool = true

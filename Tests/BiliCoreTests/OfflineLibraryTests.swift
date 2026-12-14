@@ -3,7 +3,8 @@ import XCTest
 
 // 离线缓存 beyond the single-file download: which stream a 清晰度 means, what the cache sheet lists, how cached parts
 // are grouped and what plays next, the stored danmaku, the play records and their later report to the account, the
-// network hold, and a DASH pair going through the manager (FakeMediaClient CDN, a stand-in for the AVFoundation merge).
+// network hold, a DASH pair going through the manager (FakeMediaClient CDN, a stand-in for the AVFoundation merge),
+// and how the download threads are shared by the files downloading at once.
 
 private let libHostA = "upos-sz-mirrorali.bilivideo.com"
 private let libHostB = "upos-sz-mirrorhw.bilivideo.com"
@@ -655,6 +656,33 @@ final class OfflineLibraryTests: XCTestCase {
         XCTAssertEqual(groups[1].watchedCount, 0)
     }
 
+    func testVideosCachedAloneShareAShelfInTheList() {
+        func at(_ task: OfflineTask, _ stamp: Double) -> OfflineTask {
+            var t = task
+            t.completedAt = Date(timeIntervalSince1970: stamp)
+            return t
+        }
+        // Newest first: single A, single B, a 合集, a two-part video, single C.
+        let tasks = [at(cached("a", aid: 1, title: "A"), 900), at(cached("b", aid: 2, title: "B"), 800),
+                     at(cached("s1", aid: 3, group: "s9", groupTitle: "合集名", order: 0), 700),
+                     at(cached("s2", aid: 4, group: "s9", groupTitle: "合集名", order: 1), 650),
+                     at(cached("p1", aid: 5, page: 1, title: "多P"), 600), at(cached("p2", aid: 5, page: 2, title: "多P"), 590),
+                     at(cached("c", aid: 6, title: "C"), 500)]
+        let shelves = OfflineLibrary.shelves(tasks.shuffled())
+        XCTAssertEqual(shelves.map { $0.tasks.map(\.id) }, [["a", "b"], ["s1", "s2"], ["p1", "p2"], ["c"]])
+        XCTAssertEqual(shelves.map(OfflineLibrary.isAloneShelf), [true, false, false, true])
+        XCTAssertEqual(shelves.map(\.title), ["", "合集名", "多P", ""])
+        XCTAssertEqual(Set(shelves.map(\.id)).count, 4, "each its own section")
+        XCTAssertEqual(shelves[0].bytes, 200)
+        // Nothing is lost or shown twice.
+        XCTAssertEqual(shelves.flatMap(\.tasks).map(\.id).sorted(), tasks.map(\.id).sorted())
+        XCTAssertTrue(OfflineLibrary.shelves([]).isEmpty)
+        // A 合集 of which one episode is cached keeps its own header.
+        let one = OfflineLibrary.shelves([cached("s1", aid: 3, group: "s9", groupTitle: "合集名")])
+        XCTAssertEqual(one.map(\.title), ["合集名"])
+        XCTAssertFalse(OfflineLibrary.isAloneShelf(one[0]))
+    }
+
     func testSiblingsAreTheCachedPartsOfTheSameGroup() {
         var waiting = cached("s-c", aid: 3, group: "s9", order: 2)
         waiting.state = .downloading
@@ -807,10 +835,204 @@ final class OfflinePolicyTests: XCTestCase {
     }
 }
 
+// MARK: - Threads
+
+final class OfflineSpeedPlanTests: XCTestCase {
+    func testDefaultsAreAmongTheChoices() {
+        XCTAssertTrue(OfflineSpeedPlan.threadChoices.contains(OfflineSpeedPlan.defaultThreads))
+        XCTAssertTrue(OfflineSpeedPlan.parallelChoices.contains(OfflineSpeedPlan.defaultParallel))
+        XCTAssertEqual(OfflineSpeedPlan.threadChoices, OfflineSpeedPlan.threadChoices.sorted())
+        XCTAssertEqual(GeneralSettings().offlineThreads, OfflineSpeedPlan.defaultThreads)
+        XCTAssertEqual(GeneralSettings().offlineParallel, OfflineSpeedPlan.defaultParallel)
+    }
+
+    func testThreadsAndParallelAreKeptInRange() {
+        XCTAssertEqual(OfflineSpeedPlan.threads(64), 64)
+        XCTAssertEqual(OfflineSpeedPlan.threads(0), 1)
+        XCTAssertEqual(OfflineSpeedPlan.threads(-5), 1)
+        XCTAssertEqual(OfflineSpeedPlan.threads(5000), 128)
+        XCTAssertEqual(OfflineSpeedPlan.parallel(0), 1)
+        XCTAssertEqual(OfflineSpeedPlan.parallel(2), 2)
+        XCTAssertEqual(OfflineSpeedPlan.parallel(99), 3)
+    }
+
+    func testFilesShareTheThreadsEvenly() {
+        XCTAssertEqual(OfflineSpeedPlan.share(total: 64, downloading: 0), 64, "about to start: all of them")
+        XCTAssertEqual(OfflineSpeedPlan.share(total: 64, downloading: 1), 64)
+        XCTAssertEqual(OfflineSpeedPlan.share(total: 64, downloading: 2), 32)
+        XCTAssertEqual(OfflineSpeedPlan.share(total: 64, downloading: 3), 21)
+        XCTAssertEqual(OfflineSpeedPlan.share(total: 128, downloading: 3), 42)
+        // A file is never left to crawl: a few connections over the budget instead.
+        XCTAssertEqual(OfflineSpeedPlan.share(total: 16, downloading: 3), 8)
+        // But a budget smaller than that is all a file can have.
+        XCTAssertEqual(OfflineSpeedPlan.share(total: 4, downloading: 3), 4)
+        XCTAssertEqual(OfflineSpeedPlan.share(total: 0, downloading: 2), 1)
+    }
+
+    func testRangesInFlightFollowTheThreads() {
+        XCTAssertEqual(OfflineSpeedPlan.lanes(threads: 1), 2)
+        XCTAssertEqual(OfflineSpeedPlan.lanes(threads: 16), 2)
+        XCTAssertEqual(OfflineSpeedPlan.lanes(threads: 32), 4)
+        XCTAssertEqual(OfflineSpeedPlan.lanes(threads: 64), 8)
+        XCTAssertEqual(OfflineSpeedPlan.lanes(threads: 128), 16)
+        XCTAssertEqual(OfflineSpeedPlan.lanes(threads: 9999), 16)
+        // Never fewer ranges for more threads.
+        let lanes = (1...128).map { OfflineSpeedPlan.lanes(threads: $0) }
+        XCTAssertEqual(lanes, lanes.sorted())
+    }
+
+    func testTheBudgetIsReadAsItStands() {
+        let budget = OfflineThreadBudget(total: 64)
+        XCTAssertEqual(budget.share, 64)
+        budget.set(total: 64, downloading: 3)
+        XCTAssertEqual(budget.share, 21)
+        budget.set(total: 128, downloading: 2)
+        XCTAssertEqual(budget.share, 64)
+        budget.set(total: 128, downloading: -1)
+        XCTAssertEqual(budget.share, 128)
+    }
+
+    func testTheDownloaderTakesTheThreadSetting() {
+        var settings = AccelerationSettings()
+        settings.autoConcurrency = true
+        var config = OfflineDownloadManager.btrConfig(settings, threads: 64)
+        XCTAssertEqual(config.concurrency, 64)
+        XCTAssertFalse(config.autoConcurrency, "the player's ladder follows a buffer a download does not have")
+        XCTAssertEqual(config.mode, .mainland, "自动 means the mainland mirrors for a whole file")
+        settings.autoConcurrency = false
+        settings.manualConcurrency = 8
+        XCTAssertEqual(OfflineDownloadManager.btrConfig(settings, threads: 128).concurrency, 128,
+                       "the player's own thread count is not the download's")
+        XCTAssertEqual(OfflineDownloadManager.btrConfig(settings, threads: 100_000).concurrency, 128)
+        settings.cdnMode = .custom
+        settings.customHosts = ["upos-sz-mirrorali.bilivideo.com"]
+        config = OfflineDownloadManager.btrConfig(settings, threads: 32)
+        XCTAssertEqual(config.mode, .custom)
+        XCTAssertEqual(config.customHosts, ["upos-sz-mirrorali.bilivideo.com"])
+        // 加速 off: still many connections, but only to the hosts Bilibili named.
+        settings.enabled = false
+        config = OfflineDownloadManager.btrConfig(settings, threads: 32)
+        XCTAssertEqual(config.mode, .original)
+        XCTAssertEqual(config.concurrency, 32)
+        // Without the setting nothing changes for the 加速 switch's own count.
+        XCTAssertEqual(OfflineDownloadManager.btrConfig(settings).concurrency, 8)
+    }
+
+    func testARunUsesManyConnectionsWhateverTheAccelerationSwitchSays() {
+        var settings = AccelerationSettings()
+        settings.enabled = false
+        var base = OfflineJobConfig()
+        base.lanes = 2
+        var config = OfflineDownloadManager.jobConfig(base, settings: settings, threads: 64)
+        XCTAssertTrue(config.accelerated)
+        XCTAssertEqual(config.lanes, 8)
+        config = OfflineDownloadManager.jobConfig(base, settings: settings, threads: 1)
+        XCTAssertFalse(config.accelerated, "one thread is the plain single connection")
+        // No thread setting: as before it existed.
+        config = OfflineDownloadManager.jobConfig(base, settings: settings, threads: nil)
+        XCTAssertFalse(config.accelerated)
+        XCTAssertEqual(config.lanes, 2)
+        settings.enabled = true
+        XCTAssertTrue(OfflineDownloadManager.jobConfig(base, settings: settings, threads: nil).accelerated)
+    }
+}
+
+final class OfflineNodeMemoryTests: XCTestCase {
+    private let all = ["a.bilivideo.com", "b.bilivideo.com", "c.bilivideo.com", "d.bilivideo.com", "e.bilivideo.com"]
+
+    private func node(_ host: String, _ state: CDNNodeStatus.State, _ bps: Double = 0) -> CDNNodeStatus {
+        CDNNodeStatus(host: host, state: state, bytesPerSecond: bps)
+    }
+
+    func testNothingKnownLeavesTheListAlone() {
+        let memory = OfflineNodeMemory()
+        XCTAssertNil(memory.usable(all, now: 1000))
+        memory.record([node(all[0], .healthy, 1000), node(all[1], .untested)], now: 1000)
+        XCTAssertNil(memory.usable(all, now: 1001))
+    }
+
+    func testAHostAFileGaveUpOnIsLeftOutForAWhile() {
+        let memory = OfflineNodeMemory()
+        memory.record([node(all[0], .banned), node(all[1], .blocked), node(all[2], .healthy, 5000), node(all[3], .untested)],
+                      now: 1000)
+        XCTAssertEqual(memory.usable(all, now: 1001), [all[2], all[3], all[4]], "in the list's own order")
+        XCTAssertEqual(memory.usable(all, now: 1000 + OfflineNodeMemory.ttlSeconds - 1), [all[2], all[3], all[4]])
+        XCTAssertNil(memory.usable(all, now: 1000 + OfflineNodeMemory.ttlSeconds), "tried again after that")
+    }
+
+    func testAHostThatWorksAgainComesBack() {
+        let memory = OfflineNodeMemory()
+        memory.record([node(all[0], .banned)], now: 1000)
+        XCTAssertEqual(memory.usable(all, now: 1001)?.count, 4)
+        memory.record([node(all[0], .healthy, 800)], now: 1010)
+        XCTAssertNil(memory.usable(all, now: 1011))
+        // Not asked this time says nothing about it.
+        memory.record([node(all[1], .banned)], now: 1020)
+        memory.record([node(all[1], .untested)], now: 1030)
+        XCTAssertEqual(memory.usable(all, now: 1031), [all[0], all[2], all[3], all[4]])
+    }
+
+    func testTooFewHostsLeftMeansTheHostsAreNotTheTrouble() {
+        let memory = OfflineNodeMemory()
+        memory.record([node(all[0], .banned), node(all[1], .banned), node(all[2], .banned)], now: 1000)
+        XCTAssertNil(memory.usable(all, now: 1001), "two of five left: rather all of them than those two alone")
+        XCTAssertEqual(memory.usable(all + ["f.bilivideo.com"], now: 1001)?.count, 3)
+        // A clock set back does not keep a host out for ever.
+        XCTAssertNil(memory.usable(all + ["f.bilivideo.com"], now: 500))
+    }
+
+    func testOnlyTheMainlandListIsTrimmed() {
+        let memory = OfflineNodeMemory()
+        memory.record([node(BTRCDN.mainlandHosts[0], .banned), node(BTRCDN.mainlandHosts[1], .banned)], now: 1000)
+        var config = BTRConfig()
+        config.mode = .mainland
+        config.concurrency = 64
+        let trimmed = OfflineDownloadManager.withoutDroppedHosts(config, memory: memory, now: 1001)
+        XCTAssertEqual(trimmed.mode, .custom)
+        XCTAssertEqual(trimmed.customHosts, Array(BTRCDN.mainlandHosts.dropFirst(2)))
+        XCTAssertEqual(trimmed.concurrency, 64)
+        XCTAssertEqual(OfflineDownloadManager.withoutDroppedHosts(config, memory: memory, now: 5000), config, "forgotten by then")
+        // The user's own hosts are theirs.
+        for mode in [CDNMode.overseas, .original, .custom] {
+            config.mode = mode
+            config.customHosts = mode == .custom ? ["upos-sz-mirrorali.bilivideo.com"] : []
+            XCTAssertEqual(OfflineDownloadManager.withoutDroppedHosts(config, memory: memory, now: 1001), config)
+        }
+    }
+}
+
+private final class ConfigLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var list: [() -> BTRConfig] = []
+
+    func add(_ config: @escaping () -> BTRConfig) {
+        lock.lock()
+        list.append(config)
+        lock.unlock()
+    }
+
+    var last: (() -> BTRConfig)? {
+        lock.lock()
+        defer { lock.unlock() }
+        return list.last
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return list.count
+    }
+}
+
 // MARK: - The manager: play records, danmaku, network hold, a DASH pair
 
 private final class NetworkBox: @unchecked Sendable {
     var state = OfflineNetworkState()
+}
+
+/// The manager's fake CDN, for a test that wants to set how its hosts behave.
+private final class ClientBox {
+    var client: FakeMediaClient?
 }
 
 private final class HistoryCollector: @unchecked Sendable {
@@ -855,7 +1077,7 @@ final class OfflineManagerLibraryTests: XCTestCase {
     private var layout: OfflineStorageLayout { OfflineStorageLayout(root: root) }
 
     /// `stored`: what an earlier run left (with a file each); nil keeps what is on disk (a relaunch).
-    private func makeManager(stored: [OfflineTask]? = [],
+    private func makeManager(stored: [OfflineTask]? = [], headDelayMs: Double = 0, clientBox: ClientBox? = nil,
                              configure: (inout OfflineDownloadManager.Dependencies) -> Void = { _ in }) -> OfflineDownloadManager {
         if let stored {
             OfflineStorageIO.prepareRoot(root)
@@ -877,12 +1099,17 @@ final class OfflineManagerLibraryTests: XCTestCase {
         tuning.hedgeDelayMs = 300
         tuning.roundPauseBaseMs = 20
         tuning.hedgePollMs = 10
+        // Like the chunks below: a download's pieces in small, so a chunk is still several of them.
+        tuning.bulkMinPieceBytes = 32 * 1024
+        tuning.bulkMaxPieceBytes = 32 * 1024
         var job = OfflineJobConfig()
         job.chunkBytes = 128 * 1024
         job.lanes = 2
         job.retryPauseMs = 10
         job.progressIntervalMs = 20
         let client = FakeMediaClient(total: fileBytes)
+        client.headDelayMs = headDelayMs
+        clientBox?.client = client
         var deps = OfflineDownloadManager.Dependencies(
             layout: layout,
             resolveSource: { _ in throw OfflineDownloadError.noSource },
@@ -1236,5 +1463,147 @@ final class OfflineManagerLibraryTests: XCTestCase {
         await eventually { manager.task(id: "BV1_2")?.hasDanmaku == true }
         XCTAssertEqual(manager.task(id: "BV1_2")?.state, .completed)
         XCTAssertEqual(manager.task(id: "BV1_2")?.danmakuCount, 1)
+    }
+
+    // MARK: Threads
+
+    /// Files that take a moment each (every request waits), so several are under way together.
+    private func slowManager(threads: @escaping () -> Int, parallel: @escaping () -> Int,
+                             configs: ConfigLog) -> OfflineDownloadManager {
+        let source = plainSource()
+        return makeManager(headDelayMs: 60) { deps in
+            deps.threads = threads
+            deps.parallel = parallel
+            deps.resolveSource = { _ in source }
+            let make = deps.makeDownloader
+            deps.makeDownloader = { config in
+                configs.add(config)
+                return make(config)
+            }
+        }
+    }
+
+    func testSeveralFilesDownloadAtOnceAndShareTheThreads() async {
+        let configs = ConfigLog()
+        let manager = slowManager(threads: { 64 }, parallel: { 3 }, configs: configs)
+        XCTAssertEqual(manager.threadLimit, 64)
+        let tasks = (1...5).map { cacheTask(aid: Int64($0), cid: Int64($0 + 100)) }
+        XCTAssertEqual(manager.enqueue(tasks), 5)
+        var most = 0
+        var sharesOfThree = Set<Int>()
+        let end = Date().addingTimeInterval(20)
+        while manager.completedTasks.count < 5 && Date() < end {
+            let running = manager.tasks.filter { $0.state == .downloading }.count
+            most = max(most, running)
+            if running == 3, let config = configs.last { sharesOfThree.insert(config().concurrency) }
+            try? await Task.sleep(nanoseconds: 2_000_000)
+        }
+        XCTAssertEqual(manager.completedTasks.count, 5)
+        XCTAssertEqual(most, 3, "three at once, never more")
+        XCTAssertEqual(sharesOfThree, [21], "64 threads between three files")
+        XCTAssertEqual(configs.count, 5, "one downloader per file")
+        XCTAssertEqual(configs.last?().concurrency, 64, "nothing else downloads any more: the whole budget")
+        for task in tasks {
+            XCTAssertEqual(OfflineStorageIO.fileSize(layout.videoURL(for: task.id)), fileBytes)
+        }
+    }
+
+    func testTheNextFileSkipsHostsTheLastOneGaveUpOn() async {
+        let silentA = BTRCDN.mainlandHosts[0], silentB = BTRCDN.mainlandHosts[1]
+        let configs = ConfigLog()
+        // As playurl answers abroad: the file is named on an overseas host, which also answers the first question
+        // about its size, so no mainland mirror is known when the first pieces go out.
+        let source = OfflineSource(urls: ["https://upos-sz-mirrorcosov.bilivideo.com/upgcxcode/00/00/1/plain.mp4?deadline=4000000000&os=x"],
+                                   quality: 80, qualityTitle: "1080P 高清")
+        var mainland = AccelerationSettings()
+        mainland.cdnMode = .mainland
+        let settings = mainland
+        let clientBox = ClientBox()
+        let manager = makeManager(clientBox: clientBox) { deps in
+            deps.threads = { 16 }
+            deps.parallel = { 1 }
+            deps.settings = { settings }
+            deps.resolveSource = { _ in source }
+            let make = deps.makeDownloader
+            deps.makeDownloader = { config in
+                configs.add(config)
+                return make(config)
+            }
+        }
+        let client = clientBox.client!
+        // Two mirrors at the head of the list answer nothing at all.
+        client.set(silentA, .hang)
+        client.set(silentB, .hang)
+        let first = cacheTask(aid: 1, cid: 101)
+        _ = manager.enqueue([first])
+        await eventually(30) { manager.task(id: first.id)?.isCompleted == true }
+        XCTAssertEqual(manager.task(id: first.id)?.state, .completed)
+        // Each was asked for a piece, and as the other's second copy: twice nothing, and the file drops them.
+        XCTAssertGreaterThanOrEqual(client.count(silentA), 2, "the first file had to find out")
+        XCTAssertGreaterThanOrEqual(client.count(silentB), 2)
+        let askedA = client.count(silentA), askedB = client.count(silentB)
+
+        let second = cacheTask(aid: 2, cid: 102)
+        _ = manager.enqueue([second])
+        await eventually(30) { manager.task(id: second.id)?.isCompleted == true }
+        XCTAssertEqual(manager.task(id: second.id)?.state, .completed)
+        XCTAssertEqual(client.count(silentA), askedA, "not asked again")
+        XCTAssertEqual(client.count(silentB), askedB)
+        let config = configs.last?()
+        XCTAssertEqual(config?.mode, .custom)
+        XCTAssertEqual(config?.customHosts, Array(BTRCDN.mainlandHosts.dropFirst(2)))
+        XCTAssertEqual(OfflineStorageIO.fileSize(layout.videoURL(for: second.id)), fileBytes)
+    }
+
+    func testOneFileAtATimeWhenAskedTo() async {
+        let configs = ConfigLog()
+        let manager = slowManager(threads: { 32 }, parallel: { 1 }, configs: configs)
+        let tasks = (1...3).map { cacheTask(aid: Int64($0), cid: Int64($0 + 100)) }
+        _ = manager.enqueue(tasks)
+        var most = 0
+        var shares = Set<Int>()
+        let end = Date().addingTimeInterval(20)
+        while manager.completedTasks.count < 3 && Date() < end {
+            let running = manager.tasks.filter { $0.state == .downloading }.count
+            most = max(most, running)
+            if running == 1, let config = configs.last { shares.insert(config().concurrency) }
+            try? await Task.sleep(nanoseconds: 2_000_000)
+        }
+        XCTAssertEqual(manager.completedTasks.count, 3)
+        XCTAssertEqual(most, 1)
+        XCTAssertEqual(shares, [32])
+    }
+
+    func testChangingTheSettingsAppliesToWhatIsRunning() async {
+        let configs = ConfigLog()
+        let limits = CallCounter()
+        limits.hit("parallel")
+        (0..<16).forEach { _ in limits.hit("threads") }
+        let manager = slowManager(threads: { limits["threads"] }, parallel: { limits["parallel"] }, configs: configs)
+        let tasks = (1...3).map { cacheTask(aid: Int64($0), cid: Int64($0 + 100)) }
+        _ = manager.enqueue(tasks)
+        XCTAssertEqual(manager.tasks.filter { $0.state == .downloading }.count, 1)
+        // The run makes its downloader once it knows what to download.
+        await eventually { configs.count == 1 }
+        XCTAssertEqual(configs.last?().concurrency, 16)
+        // 「同时缓存」 1 → 3 and 「下载线程数」 16 → 48 while the first file is under way.
+        limits.hit("parallel")
+        limits.hit("parallel")
+        (0..<32).forEach { _ in limits.hit("threads") }
+        manager.speedSettingsChanged()
+        XCTAssertEqual(manager.tasks.filter { $0.state == .downloading }.count, 3, "the others start at once")
+        XCTAssertEqual(configs.last?().concurrency, 16, "the running file: 48 threads between three now")
+        XCTAssertEqual(manager.threadLimit, 48)
+        var sharesOfThree = Set<Int>()
+        let end = Date().addingTimeInterval(20)
+        while manager.completedTasks.count < 3 && Date() < end {
+            if manager.tasks.filter({ $0.state == .downloading }).count == 3, configs.count == 3, let config = configs.last {
+                sharesOfThree.insert(config().concurrency)
+            }
+            try? await Task.sleep(nanoseconds: 2_000_000)
+        }
+        XCTAssertEqual(sharesOfThree, [16])
+        XCTAssertEqual(manager.completedTasks.count, 3)
+        XCTAssertEqual(configs.last?().concurrency, 48)
     }
 }

@@ -1,7 +1,8 @@
 import Foundation
 import Combine
 
-// 离线缓存 manager: the persisted task queue (FIFO, one download at a time by default), pause / resume / retry /
+// 离线缓存 manager: the persisted task queue (FIFO; 「同时缓存」 files download at once and share the 「下载线程数」
+// connections, see `OfflineSpeedPlan`), pause / resume / retry /
 // delete, storage usage, the danmaku stored with each part, the record of what was watched from the cache (and its
 // way to the account's history), the network the downloads may use, and the app lifecycle (downloads stop while the
 // app is in the background and continue when it returns, from the bytes already on disk). The UI binds to it as an
@@ -27,6 +28,11 @@ final class OfflineDownloadManager: ObservableObject {
         var settings: () -> AccelerationSettings
         var job = OfflineJobConfig()
         var maxActiveTasks = 1
+        /// 「下载线程数」: connections the whole queue may use, shared by the files downloading at once
+        /// (`OfflineSpeedPlan`). nil: every file gets the 加速 settings' own thread count and `job.lanes`.
+        var threads: (() -> Int)? = nil
+        /// 「同时缓存」: files downloading at once (nil: `maxActiveTasks`).
+        var parallel: (() -> Int)? = nil
         /// Progress is written to the manifest at most this often (state changes immediately).
         var persistIntervalMs: Double = 3000
         var clock: MonotonicClock = SystemClock.shared
@@ -54,12 +60,20 @@ final class OfflineDownloadManager: ObservableObject {
     /// Free space on the device (nil when unknown), refreshed by `refreshStorage()`.
     @Published private(set) var freeDiskBytes: Int64?
     /// Tasks whose video and audio are being joined right now.
-    @Published private(set) var merging: Set<String> = []
+    @Published private(set) var merging: Set<String> = [] {
+        didSet { syncBudget() }
+    }
     /// Why nothing downloads although tasks wait (nil: nothing holds them back).
     @Published private(set) var hold: OfflineHold?
 
     let dependencies: Dependencies
-    private var active: [String: OfflineActiveRun] = [:]
+    private var active: [String: OfflineActiveRun] = [:] {
+        didSet { syncBudget() }
+    }
+    /// The connections of the queue, split between the files that are downloading (not the ones being joined).
+    private let budget = OfflineThreadBudget()
+    /// CDN hosts the last files gave up on: the next ones do not start with them.
+    private let nodeMemory = OfflineNodeMemory()
     /// Runs of deleted tasks that are still winding down: a task queued again under the same id waits for them (one
     /// writer per file).
     private var draining: [String: OfflineActiveRun] = [:]
@@ -491,10 +505,26 @@ final class OfflineDownloadManager: ObservableObject {
         let now = currentHold()
         if hold != now { hold = now }
         guard now == nil else { return }
+        let limit = dependencies.parallel.map { OfflineSpeedPlan.parallel($0()) } ?? max(1, dependencies.maxActiveTasks)
         for task in tasks where task.state == .waiting && active[task.id] == nil && draining[task.id] == nil {
-            guard active.count < max(1, dependencies.maxActiveTasks) else { return }
+            guard active.count < limit else { return }
             start(task.id)
         }
+    }
+
+    /// 「下载线程数」 or 「同时缓存」 changed: the running downloads take their new share with their next range, and
+    /// more files start if more may run.
+    func speedSettingsChanged() {
+        syncBudget()
+        schedule()
+    }
+
+    /// Connections the queue is using at most right now (0: no 「下载线程数」 is set up).
+    var threadLimit: Int { dependencies.threads.map { OfflineSpeedPlan.threads($0()) } ?? 0 }
+
+    private func syncBudget() {
+        guard let threads = dependencies.threads else { return }
+        budget.set(total: threads(), downloading: active.keys.filter { !merging.contains($0) }.count)
     }
 
     private func start(_ id: String) {
@@ -503,11 +533,14 @@ final class OfflineDownloadManager: ObservableObject {
         tasks[i].errorMessage = nil
         let snapshot = tasks[i]
         let settings = dependencies.settings()
-        var config = dependencies.job
-        config.accelerated = settings.enabled
+        let threads = dependencies.threads.map { OfflineSpeedPlan.threads($0()) }
+        var config = Self.jobConfig(dependencies.job, settings: settings, threads: threads)
+        config.onNodes = Self.nodeRecorder(nodeMemory, now: dependencies.now)
         let run = OfflineTaskRun(task: snapshot, layout: dependencies.layout, config: config,
                                  makeDownloader: Self.downloaderFactory(dependencies.makeDownloader,
-                                                                        config: Self.btrConfig(settings)),
+                                                                        config: Self.btrConfig(settings, threads: threads),
+                                                                        budget: threads == nil ? nil : budget,
+                                                                        memory: nodeMemory, now: dependencies.now),
                                  clock: dependencies.clock,
                                  resolve: Self.boundResolver(dependencies.resolveSource, task: snapshot),
                                  mux: dependencies.mux)
@@ -667,20 +700,67 @@ final class OfflineDownloadManager: ObservableObject {
 
     // MARK: Helpers
 
-    /// The user's CDN mode, custom hosts and 加速 switch, with a fixed thread count: `OfflineJobConfig.defaultThreads`
-    /// for 自动 (the auto ladder follows the player's buffer, which a download does not have), else the manual one.
-    nonisolated static func btrConfig(_ settings: AccelerationSettings) -> BTRConfig {
+    /// The user's CDN mode and custom hosts with a fixed thread count (the auto ladder follows the player's buffer,
+    /// which a download does not have). With 「下载线程数」 (`threads`) that count, and a download is always spread
+    /// over many connections: with 加速 off they go to the hosts Bilibili itself named, none is swapped in. Without
+    /// it, `OfflineJobConfig.defaultThreads` for 自动 and else the manual count of the 加速 settings.
+    nonisolated static func btrConfig(_ settings: AccelerationSettings, threads: Int? = nil) -> BTRConfig {
         var config = BTRConfig(settings: settings, maxAutoThreads: 32)
         config.autoConcurrency = false
-        config.concurrency = settings.autoConcurrency
-            ? OfflineJobConfig.defaultThreads : min(64, max(4, settings.manualConcurrency))
+        if let threads {
+            config.concurrency = OfflineSpeedPlan.threads(threads)
+            if !settings.enabled { config.mode = .original }
+        } else {
+            config.concurrency = settings.autoConcurrency
+                ? OfflineJobConfig.defaultThreads : min(64, max(4, settings.manualConcurrency))
+        }
         return config
     }
 
-    // Built outside the main actor so the closures are not main-actor isolated (the run calls them off it).
+    /// One run's knobs: with 「下载线程数」 the ranges in flight follow it and the many connections are used whatever
+    /// the 加速 switch says (one thread means the plain single connection); without it the 加速 switch decides.
+    nonisolated static func jobConfig(_ base: OfflineJobConfig, settings: AccelerationSettings,
+                                      threads: Int?) -> OfflineJobConfig {
+        var config = base
+        if let threads {
+            config.lanes = OfflineSpeedPlan.lanes(threads: threads)
+            config.accelerated = threads > 1
+        } else {
+            config.accelerated = settings.enabled
+        }
+        return config
+    }
+
+    // Built outside the main actor so the closures are not main-actor isolated (the run calls them off it). With a
+    // budget the downloader reads, whenever it starts a range, its share of the threads and which mainland mirrors
+    // the files before it gave up on.
     private nonisolated static func downloaderFactory(_ make: @escaping (@escaping () -> BTRConfig) -> BTRDownloading,
-                                                      config: BTRConfig) -> () -> BTRDownloading {
-        { make({ config }) }
+                                                      config: BTRConfig, budget: OfflineThreadBudget?,
+                                                      memory: OfflineNodeMemory,
+                                                      now: @escaping () -> Date) -> () -> BTRDownloading {
+        guard let budget else { return { make({ config }) } }
+        return {
+            make({
+                var shared = config
+                shared.concurrency = budget.share
+                return withoutDroppedHosts(shared, memory: memory, now: now().timeIntervalSince1970)
+            })
+        }
+    }
+
+    /// The mainland mirror list without the hosts the last files gave up on (as a custom host list: the downloader
+    /// then asks nobody else). Other modes are the user's own choice of hosts and stay as they are.
+    nonisolated static func withoutDroppedHosts(_ config: BTRConfig, memory: OfflineNodeMemory, now: Double) -> BTRConfig {
+        guard config.mode == .mainland, let hosts = memory.usable(BTRCDN.mainlandHosts, now: now) else { return config }
+        var trimmed = config
+        trimmed.mode = .custom
+        trimmed.customHosts = hosts
+        return trimmed
+    }
+
+    private nonisolated static func nodeRecorder(_ memory: OfflineNodeMemory,
+                                                 now: @escaping () -> Date) -> ([CDNNodeStatus]) -> Void {
+        { nodes in memory.record(nodes, now: now().timeIntervalSince1970) }
     }
 
     private nonisolated static func boundResolver(_ resolve: @escaping (OfflineTask) async throws -> OfflineSource,

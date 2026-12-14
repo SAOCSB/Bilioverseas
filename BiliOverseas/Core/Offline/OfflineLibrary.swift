@@ -176,6 +176,31 @@ enum OfflineLibrary {
         return groups.sorted { $0.newest > $1.newest }
     }
 
+    /// The groups as the 离线缓存 list shows them, each under a header: a 合集 / 番剧 and a video of several parts
+    /// as they are, and the videos cached on their own that follow one another put together on one shelf (title
+    /// "", id "alone:…", newest first), so that a single video does not stand without a header right under the
+    /// section above it.
+    static func shelves(_ completed: [OfflineTask]) -> [OfflineGroup] {
+        var out: [OfflineGroup] = []
+        for group in groups(completed) {
+            guard !group.isSeries, group.tasks.count == 1 else {
+                out.append(group)
+                continue
+            }
+            if let last = out.last, isAloneShelf(last) {
+                out[out.count - 1].tasks.append(contentsOf: group.tasks)
+            } else {
+                out.append(OfflineGroup(id: "alone:" + group.id, title: "", isSeries: false, tasks: group.tasks))
+            }
+        }
+        return out
+    }
+
+    /// A shelf of videos cached on their own (`shelves`), not a 合集 or the parts of one video.
+    static func isAloneShelf(_ group: OfflineGroup) -> Bool {
+        group.id.hasPrefix("alone:")
+    }
+
     /// The cached parts playback moves through from `task`: its group, in play order.
     static func siblings(of task: OfflineTask, in completed: [OfflineTask]) -> [OfflineTask] {
         let key = groupKey(task)

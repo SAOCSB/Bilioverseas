@@ -29,6 +29,12 @@ struct BTRTuning {
     /// Without a deadline BTR hedges after a fixed delay. `true` uses lemon's pace-aware `hedgeDue` (no deadline
     /// term) instead, which lemon measured to save ~30 % duplicate traffic on slow overseas links.
     var pacedHedgeWithoutDeadline = false
+    /// A piece of `downloadScattered` is about this long on one connection, within these bounds. Much longer than
+    /// a playback piece: a request to a far node waits about 0.3 s for its first byte, as long as a 0.6 s piece then
+    /// takes to arrive, and nothing waits for these bytes in file order.
+    var bulkPieceSeconds: Double = 3
+    var bulkMinPieceBytes = 1024 * 1024
+    var bulkMaxPieceBytes = 4 * 1024 * 1024
 
     static let standard = BTRTuning()
 }
@@ -84,6 +90,18 @@ final class BTRMeter: @unchecked Sendable {
         let divisor = Int64(max(1, min(max(4, hostCount), pieceLimit)))
         let spread = Int((rangeLength + divisor - 1) / divisor)
         return max(BTRConstants.minChunkBytes, min(BTRConstants.maxChunkBytes, target, spread))
+    }
+
+    /// A bulk piece: `seconds` of one connection in 64 KiB steps, within the bounds; the lower bound until a
+    /// connection has been measured (many small pieces first, so every node is tried and a short file still uses
+    /// all the connections).
+    func bulkPieceBytes(seconds: Double, minimum: Int, maximum: Int) -> Int {
+        let low = max(BTRConstants.minChunkBytes, minimum)
+        let bps = values.connectionBps
+        guard bps > 0, seconds > 0 else { return low }
+        let unit = Double(64 * 1024)
+        let target = Int((bps * seconds / unit).rounded(.down) * unit)
+        return max(low, min(max(low, maximum), target))
     }
 }
 
@@ -242,10 +260,16 @@ final class BTRPieceBuffer: @unchecked Sendable {
     private var count = 0
     private var dropped = false
     private let onGrow: (() -> Void)?
+    /// Set for a piece whose bytes go straight to a consumer that stores them itself (`downloadScattered`).
+    private let drain: ((Data, Int64) async throws -> Void)?
+    /// The consumer refused bytes of this piece. They count as passed on although they are not stored, so the piece
+    /// can never be complete: every later chunk fails the same way.
+    private var consumerFailure: BTRConsumerError?
 
-    init(piece: BTRPiece, onGrow: (() -> Void)? = nil) {
+    init(piece: BTRPiece, onGrow: (() -> Void)? = nil, drain: ((Data, Int64) async throws -> Void)? = nil) {
         self.piece = piece
         self.onGrow = onGrow
+        self.drain = drain
     }
 
     var verifiedCount: Int {
@@ -269,6 +293,40 @@ final class BTRPieceBuffer: @unchecked Sendable {
         count = end
         lock.unlock()
         onGrow?()
+    }
+
+    /// A verified chunk from an attempt: kept for the feed (`offer`) or, for a piece that passes its bytes on,
+    /// handed to the consumer with its place in the file. Either way only what extends the prefix counts, so two
+    /// copies of a piece never deliver a byte twice. Nothing is kept when passing on: only how far the piece got.
+    func accept(_ chunk: Data, at offset: Int) async throws {
+        guard let drain else {
+            offer(chunk, at: offset)
+            return
+        }
+        lock.lock()
+        if let consumerFailure {
+            lock.unlock()
+            throw consumerFailure
+        }
+        let end = min(offset + chunk.count, piece.length)
+        guard offset <= count, end > count else {
+            lock.unlock()
+            return
+        }
+        let from = chunk.startIndex + (count - offset)
+        let fresh = Data(chunk[from..<(from + (end - count))])
+        let place = piece.start + Int64(count)
+        count = end
+        lock.unlock()
+        do {
+            try await drain(fresh, place)
+        } catch {
+            let failure = BTRConsumerError(underlying: error)
+            lock.lock()
+            if consumerFailure == nil { consumerFailure = failure }
+            lock.unlock()
+            throw failure
+        }
     }
 
     /// Resume point for a new attempt: the prefix if it is ≥ `minBytes` and the piece is not complete, else 0.
@@ -775,6 +833,15 @@ final class BTRDownloader: BTRDownloading, @unchecked Sendable {
         return try await runOperation { try await self.direct(range, track: track, onBytes: onBytes) }
     }
 
+    func downloadScattered(_ range: ByteRange, track handle: BTRTrackHandle, priority: Int,
+                           onBytes: @escaping (Data, Int64) async throws -> Void) async throws -> Int64 {
+        guard let track = handle as? BTRTrack else { throw BTRError.foreignTrack }
+        guard range.start >= 0, range.end >= range.start else { throw BTRError.rangeRejected(status: 416) }
+        return try await runOperation {
+            try await self.downloadBulk(range, track: track, basePriority: Double(priority), onBytes: onBytes)
+        }
+    }
+
     var stats: BTRStats {
         let snap = pool.snapshot
         let t = traffic.snapshot(at: clock.nowMs())
@@ -1006,6 +1073,47 @@ final class BTRDownloader: BTRDownloading, @unchecked Sendable {
         }
     }
 
+    /// A range for a caller that stores the bytes itself (the offline cache): pieces of about `bulkPieceSeconds`
+    /// on one connection, every one under way at once as far as the slots go, spread over the nodes like an
+    /// ordinary range's, each handing its verified bytes over with their file offset as they arrive. No piece waits
+    /// for the ones before it, so nothing is held in memory and a slow piece holds up nothing but itself.
+    private func downloadBulk(_ range: ByteRange, track: BTRTrack, basePriority: Double,
+                              onBytes: @escaping (Data, Int64) async throws -> Void) async throws -> Int64 {
+        let s = settings()
+        pool.setLimit(s.concurrency)
+        let resolver = track.resolver
+        let preferred = resolver.rangeCandidates().btrDeduped()
+        let rescueReserve = s.concurrency >= 8 ? min(8, max(1, (s.concurrency + 7) / 8)) : 0
+        let pieceBytes = meter.bulkPieceBytes(seconds: tuning.bulkPieceSeconds, minimum: tuning.bulkMinPieceBytes,
+                                              maximum: tuning.bulkMaxPieceBytes)
+        let pieces = BTRRangeCore.splitRange(start: range.start, end: range.end, concurrency: BTRConstants.maxSplitPieces,
+                                             minChunkBytes: pieceBytes)
+        let primaries = assigner.assignPrimaries(preferred, source: resolver, count: pieces.count)
+        let early = BTREarlyHedge(limit: rescueReserve)
+        do {
+            return try await withThrowingTaskGroup(of: Int64.self) { group in
+                for (i, piece) in pieces.enumerated() {
+                    let buffer = BTRPieceBuffer(piece: piece, drain: onBytes)
+                    let piecePreferred = BTRAssigner.preferredFor(i < primaries.count ? primaries[i] : nil, preferred)
+                    group.addTask {
+                        try await self.downloadPiece(piece, buffer: buffer, track: track, preferred: piecePreferred,
+                                                     mode: .ordinary, priority: basePriority, deadline: nil,
+                                                     earlyHedge: early, autoOn: s.autoOn).total
+                    }
+                }
+                var total: Int64?
+                for try await value in group {
+                    if let total, total != value { throw BTRError.totalsDiffer }
+                    total = value
+                }
+                guard let total else { throw BTRError.noCandidates }
+                return total
+            }
+        } catch let e as BTRConsumerError {
+            throw e.underlying
+        }
+    }
+
     /// Single connection over Bilibili's own URLs in order, resuming where a failed attempt stopped; same strict
     /// 206 validation; bytes go to `onBytes` as they arrive.
     private func direct(_ range: ByteRange, track: BTRTrack,
@@ -1156,6 +1264,8 @@ final class BTRDownloader: BTRDownloading, @unchecked Sendable {
                     return r
                 case .failure(let error):
                     if Task.isCancelled || error is CancellationError { throw CancellationError() }
+                    // The consumer could not take the bytes (disk full, say): no other node changes that.
+                    if error is BTRConsumerError { throw error }
                     lastError = error
                 }
             }
@@ -1205,7 +1315,7 @@ final class BTRDownloader: BTRDownloading, @unchecked Sendable {
                                 let base = buffer.resumeBase(minBytes: resumeMin)
                                 return (ByteRange(start: piece.start + Int64(base), end: piece.end), base)
                             },
-                            sink: { data, offset in buffer.offer(data, at: Int(offset - piece.start)) },
+                            sink: { data, offset in try await buffer.accept(data, at: Int(offset - piece.start)) },
                             onBegin: isCopy ? nil : { ctx in shared.setFirst(ctx) },
                             onProgress: (!isCopy && hasDeadline) ? { ctx in
                                 self.observeFirst(ctx, shared: shared, deadline: deadlineNow)
@@ -1287,6 +1397,11 @@ final class BTRDownloader: BTRDownloading, @unchecked Sendable {
                     group.cancelAll()
                     return .success(r)
                 case .finished(let i, .failure(let error)):
+                    // The consumer could not take the bytes: a copy from another node would meet the same.
+                    if error is BTRConsumerError {
+                        group.cancelAll()
+                        return .failure(error)
+                    }
                     errors[i] = error
                     finished += 1
                     if i == 0 { firstFailed = true }

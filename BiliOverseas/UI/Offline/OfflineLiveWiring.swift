@@ -4,12 +4,14 @@ import UIKit
 
 // The app-wide 离线缓存 manager: Application Support/Offline, playurl of the signed-in account (the html5 MP4 up to
 // 1080P, DASH above it and for 番剧, joined by `OfflineMuxer`), BTR downloaders (multi-CDN host swap per the 加速
-// settings) on the HTTP/1.1 client with the URLSession fallback, the danmaku and history endpoints, the network the
+// settings, 「下载线程数」 connections shared by the 「同时缓存」 files that download at once) on the HTTP/1.1 client
+// with the URLSession fallback, the danmaku and history endpoints, the network the
 // device is on, and the UIKit lifecycle — downloads go on for the background time iOS grants, stop (bytes kept) when
 // it runs out, and continue when the app returns to the foreground.
 
 extension OfflineDownloadManager {
     static let shared: OfflineDownloadManager = {
+        OfflineOpenFileLimit.raise()
         let manager = OfflineDownloadManager(dependencies: .live)
         OfflineAppEventRelay.shared.attach(manager)
         return manager
@@ -22,6 +24,10 @@ extension OfflineDownloadManager.Dependencies {
         var tuning = BTRTuning.standard
         // No playback deadline: lemon's pace-aware hedging saves duplicate traffic on slow overseas links.
         tuning.pacedHedgeWithoutDeadline = true
+        // A download's pieces are 1–4 MiB: a slow connection may take longer over one than a playback piece's 15 s
+        // (a stalled or silent one is still dropped after 4 s / 5.5 s, and a slow one gets a second copy).
+        tuning.attemptTimeoutMs = 45_000
+        tuning.pieceRetryWindowMs = 90_000
         let resolver = OfflineSourceResolver.live
         let network = OfflineNetworkMonitor.shared
         var live = OfflineDownloadManager.Dependencies(
@@ -34,10 +40,25 @@ extension OfflineDownloadManager.Dependencies {
         live.fetchDanmaku = { task in await OfflineDanmakuFetcher.live(task) }
         live.network = { network.current }
         live.wifiOnly = { AppSettings.shared.general.offlineWiFiOnly }
+        live.threads = { AppSettings.shared.general.offlineThreads }
+        live.parallel = { AppSettings.shared.general.offlineParallel }
         live.reportsHistory = { AppSettings.shared.general.reportHistory }
         live.accountMid = { BiliHTTP.shared.isLoggedIn ? BiliHTTP.shared.mid : nil }
         live.sendHistory = { report in await OfflineHistorySender.send(report) }
         return live
+    }
+}
+
+/// A download on 128 threads keeps well over a hundred sockets open (busy ones plus the keep-alive pool of every
+/// CDN host), next to the files and the rest of the app; iOS starts a process with room for 256 descriptors.
+enum OfflineOpenFileLimit {
+    static let wanted: rlim_t = 4096
+
+    static func raise() {
+        var limit = rlimit()
+        guard getrlimit(RLIMIT_NOFILE, &limit) == 0, limit.rlim_cur < wanted else { return }
+        limit.rlim_cur = min(wanted, limit.rlim_max)
+        setrlimit(RLIMIT_NOFILE, &limit)
     }
 }
 
@@ -126,6 +147,13 @@ final class OfflineAppEventRelay: NSObject {
             .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak manager] _ in manager?.networkChanged() }
+            .store(in: &cancellables)
+        // 「下载线程数」 / 「同时缓存」 apply to what is running, not only to the next cache.
+        general.map { [$0.offlineThreads, $0.offlineParallel] }
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak manager] _ in manager?.speedSettingsChanged() }
             .store(in: &cancellables)
         // Turned off: what was waiting to be reported is dropped, not kept for the day it is turned on again.
         general.map(\.reportHistory)

@@ -38,15 +38,13 @@ struct OfflineDownloadsView: View {
             if !editing {
                 recentSection
             }
-            ForEach(OfflineLibrary.groups(completed)) { group in
+            ForEach(OfflineLibrary.shelves(completed)) { group in
                 Section {
                     ForEach(group.tasks) { task in
                         completedRow(task)
                     }
                 } header: {
-                    if group.isSeries || group.tasks.count > 1 {
-                        OfflineGroupHeader(group: group)
-                    }
+                    OfflineGroupHeader(group: group)
                 }
             }
             if !editing {
@@ -84,7 +82,7 @@ struct OfflineDownloadsView: View {
                 OfflineHoldBanner(hold: hold) { manager.allowMeteredNetwork() }
                     .listRowInsets(rowInsets)
             }
-            OfflineQueueSummaryRow(summary: manager.summary)
+            OfflineQueueSummaryRow(summary: manager.summary, threads: manager.threadLimit)
                 .listRowInsets(rowInsets)
             ForEach(pending) { task in
                 selectable(task) {
@@ -169,10 +167,14 @@ struct OfflineDownloadsView: View {
                               isOn: $settings.general.offlineWiFiOnly)
             SettingsToggleRow(title: "缓存时保持屏幕常亮", subtitle: "下载进行中不自动锁屏，下完后恢复",
                               isOn: $settings.general.offlineKeepAwake)
+            SettingsValuePicker(title: "下载线程数", selection: $settings.general.offlineThreads,
+                                options: OfflineSpeedPlan.threadChoices) { "\($0) 线程" }
+            SettingsValuePicker(title: "同时缓存", selection: $settings.general.offlineParallel,
+                                options: OfflineSpeedPlan.parallelChoices) { "\($0) 个视频" }
         } header: {
             Text("缓存设置")
         } footer: {
-            Text("iOS 不允许 App 在后台长时间下载：切到后台或锁屏约半分钟后会暂停，回到 App 自动接着下。出发前请保持 App 在前台，等全部显示「已缓存」。\n离线观看的进度记在本机；开启了「记录观看历史」时，联网后会同步到 B 站历史记录。")
+            Text("多线程下载：每个视频拆成很多段，同时从多个 CDN 节点下载。线程越多越快，也更耗电、更热；同时缓存的几个视频平分这些线程。\niOS 不允许 App 在后台长时间下载：切到后台或锁屏约半分钟后会暂停，回到 App 自动接着下。出发前请保持 App 在前台，等全部显示「已缓存」。\n离线观看的进度记在本机；开启了「记录观看历史」时，联网后会同步到 B 站历史记录。")
         }
     }
 
@@ -372,14 +374,16 @@ struct OfflineHoldBanner: View {
     }
 }
 
-/// The queue as a whole: 「1.2 GB / 3.4 GB · 4.5 MB/s · 剩余约 8 分钟」 over one bar.
+/// The queue as a whole: 「1.2 GB / 3.4 GB · 4.5 MB/s · 64 线程 · 剩余约 8 分钟」 over one bar.
 struct OfflineQueueSummaryRow: View {
     let summary: OfflineQueueSummary
+    /// 「下载线程数」 in use (0: not shown).
+    var threads = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
-                Text(OfflineFormat.queue(summary))
+                Text(OfflineFormat.queue(summary, threads: threads))
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
                 Spacer(minLength: 4)
@@ -404,7 +408,8 @@ struct OfflineGroupHeader: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            Text(group.title)
+            // Videos cached on their own share one shelf, which has no title of its own.
+            Text(OfflineLibrary.isAloneShelf(group) ? "视频" : group.title)
                 .lineLimit(1)
             Spacer(minLength: 8)
             Text(detail)
@@ -664,12 +669,15 @@ enum OfflineFormat {
         return "\(received) / \(Fmt.bytes(Double(task.expectedBytes)))"
     }
 
-    /// 「3 个 · 1.2 GB / 3.4 GB · 4.5 MB/s · 剩余约 8 分钟」.
-    static func queue(_ summary: OfflineQueueSummary) -> String {
+    /// 「3 个 · 1.2 GB / 3.4 GB · 4.5 MB/s · 64 线程 · 剩余约 8 分钟」; the threads only while something comes in.
+    static func queue(_ summary: OfflineQueueSummary, threads: Int = 0) -> String {
         var parts = ["共 \(summary.count) 个"]
         let received = Fmt.bytes(Double(summary.receivedBytes))
         parts.append(summary.expectedBytes > 0 ? "\(received) / \(Fmt.bytes(Double(summary.expectedBytes)))" : received)
-        if summary.bytesPerSecond > 0 { parts.append(Fmt.speed(summary.bytesPerSecond)) }
+        if summary.bytesPerSecond > 0 {
+            parts.append(Fmt.speed(summary.bytesPerSecond))
+            if threads > 0 { parts.append("\(threads) 线程") }
+        }
         if let left = summary.secondsLeft { parts.append(timeLeft(left)) }
         return parts.joined(separator: " · ")
     }

@@ -131,8 +131,9 @@ struct OfflineRangeSet: Codable, Hashable {
 
 /// Splits what is missing into the work units the parallel lanes take one at a time.
 enum OfflineRangePlanner {
-    /// One unit: a BTR range the downloader spreads over its connections (≈ 14 pieces of ≈ 600 KiB with 16 threads).
-    static let defaultChunkBytes: Int64 = 8 * 1024 * 1024
+    /// One unit: a range the downloader cuts into pieces of 1–4 MiB for its connections, so 8–32 pieces each; a
+    /// file up to 40 MiB is one unit. Nothing of a unit waits in memory (the pieces write themselves).
+    static let defaultChunkBytes: Int64 = 32 * 1024 * 1024
     static let minimumChunkBytes: Int64 = 64 * 1024
     /// First request of every run, always at the head of the file (inside any real file, so a stale size never makes
     /// it ask past the end, which CDNs refuse and the ban list would count): learns / checks the file size and

@@ -24,6 +24,9 @@ private func offlineTuning() -> BTRTuning {
     t.hedgeDelayMs = 300
     t.roundPauseBaseMs = 20
     t.hedgePollMs = 10
+    // Like the chunks below: a download's pieces in small, so a chunk is still several of them.
+    t.bulkMinPieceBytes = 64 * 1024
+    t.bulkMaxPieceBytes = 256 * 1024
     return t
 }
 

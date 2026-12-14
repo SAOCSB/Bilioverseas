@@ -210,7 +210,46 @@ protocol BTRDownloading: AnyObject {
         onBytes: @escaping (Data) async throws -> Void
     ) async throws -> Int64
 
+    /// `range` for a caller that stores the bytes itself (a download to a file): the same verified bytes as
+    /// `download`, but each chunk comes with its offset in the file as soon as it arrives, in no order — the pieces
+    /// run side by side and none waits for the ones before it. Every byte of the range is passed exactly once
+    /// before it returns the file total; after a throw, what was passed is good and the rest is missing.
+    func downloadScattered(
+        _ range: ByteRange,
+        track: BTRTrackHandle,
+        priority: Int,
+        onBytes: @escaping (Data, Int64) async throws -> Void
+    ) async throws -> Int64
+
     var stats: BTRStats { get }
     /// Abort every request of this downloader (session closed).
     func cancelAll()
+}
+
+extension BTRDownloading {
+    /// A downloader without a bulk path of its own: the range in file order, with the offsets counted along.
+    func downloadScattered(_ range: ByteRange, track: BTRTrackHandle, priority: Int,
+                           onBytes: @escaping (Data, Int64) async throws -> Void) async throws -> Int64 {
+        let cursor = BTROrderedCursor(range.start)
+        return try await download(range, track: track, kind: .ordinary, priority: priority, deadline: nil) { data in
+            try await onBytes(data, cursor.advance(by: data.count))
+        }
+    }
+}
+
+/// Where the next chunk of an in-order delivery belongs.
+final class BTROrderedCursor: @unchecked Sendable {
+    private let lock = NSLock()
+    private var next: Int64
+
+    init(_ start: Int64) { next = start }
+
+    /// The offset of a chunk of `count` bytes; the one after it follows.
+    func advance(by count: Int) -> Int64 {
+        lock.lock()
+        defer { lock.unlock() }
+        let at = next
+        next += Int64(count)
+        return at
+    }
 }
